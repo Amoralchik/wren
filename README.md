@@ -1,6 +1,8 @@
-# Wren
+<h1><img src="docs/brand/logo.svg" alt="Wren" width="320"></h1>
 
 A tiny personal agent that lives on one server and works for one person. You message her on Telegram or in the terminal, she works in the background, and she reports back.
+
+![An investigation in the terminal: why last night's backup failed, with the evidence and a suggestion](docs/screenshots/chat.png)
 
 - **Ask**: a quick question about the server or a project.
 - **Investigate**: a long task that ends in a written report, and survives restarts.
@@ -12,6 +14,18 @@ She remembers facts about you and the server, and saves the steps of tasks that 
 One Rust binary, one SQLite file, no agent framework, no open ports. She works with any OpenAI-compatible API that supports tool calls, OpenRouter by default.
 
 > **Status: early.** Developed and used on Windows so far. The systemd setup is written but has not been tried on a real server yet.
+
+## A look around
+
+**She suggests, you approve.** After a job she may want to remember a fact or save the steps. You see every line first.
+
+![The memory screen: a changed fact shown as a diff, and a new skill waiting for approval](docs/screenshots/memory.png)
+
+**Watches stay silent until something changes.** Say when to look and what to look for.
+
+![The watches screen: three checks with their schedules and latest results](docs/screenshots/watches.png)
+
+The screenshots show the real `wren ui`, with an invented server and scripted answers. The colors come from your terminal's theme; these use [Wren's own](docs/BRAND.md#terminal-theme).
 
 ## Try it
 
