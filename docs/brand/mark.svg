@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="20 20 224 224" role="img" aria-label="Wren">
+  <path fill="#7F9A2E" d="M36 36h30v78H36z"/>
+  <path fill="#AF6E3C" fill-rule="evenodd" d="M36 122h38c30 0 36-70 84-70 20 0 35 11 40 26l36 10-34 12c0 58-36 100-86 100-44 0-78-34-78-78zM165 80a8 8 0 1 0 0 16 8 8 0 0 0 0-16z"/>
+  <path fill="none" stroke="#AF6E3C" stroke-width="9" d="M102 196v32M130 196v32"/>
+</svg>
