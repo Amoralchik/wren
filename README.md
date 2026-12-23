@@ -37,22 +37,23 @@ cargo run --release -- ui
 
 Fill in the API key and the model, press Ctrl+S, then Tab to chat. Telegram is optional.
 
-She can run no commands until you allow some. Copy the example list and edit it:
+She can run no commands and read no files until you allow some. Copy the example lists and edit them:
 
 ```bash
 cp docs/safe-commands.example.txt data/safe-commands.txt
+cp docs/safe-folders.example.txt data/safe-folders.txt
 ```
 
 `wren --help` lists all commands and settings. To run her on a server, see [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## What she may do
 
-- **Commands** run only when they match your safe list, and never through a shell. She never edits that list.
-- **Files**: she can read any text file her user can read, except those that look like secrets by name. Run her as a user of her own, as the deploy guide does.
+- **Commands** run only when they match your safe list, and never through a shell. Options such as `-n` have to be on the list too. She never edits it.
+- **Files**: she can read text files in the folders you list, except those that look like secrets by name. Run her as a user of her own, as the deploy guide does.
 - **Changes** to a file are shown to you line by line and written only after you approve. The old file and the diff are kept.
 - **Telegram**: only your user ID is answered.
 
-What she reads, including file contents and command output, is sent to the model provider you choose. The checks for secrets catch common cases, not all of them. Model calls cost money; every job has a limit you can set, and watches and weekly reviews run without you asking.
+What she reads, including file contents and command output, is sent to the model provider you choose. Passwords and keys she recognises are blanked out first, but that catches common cases, not all of them. Model calls cost money; every job has a limit you can set, and watches and weekly reviews run without you asking.
 
 ## Contributing
 

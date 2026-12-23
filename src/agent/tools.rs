@@ -1,12 +1,12 @@
 //! The two read-only tools: a shell command checked against the owner's
-//! safe list, and a file read.
+//! safe list, and a file read inside the folders the owner allows.
 //!
 //! Commands never go through a shell. The command line is split on
 //! whitespace and the program is started directly, so pipes, redirects and
 //! substitutions cannot happen.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::model::ToolSpec;
+use super::redact::{REDACTED, redact};
 use super::{SECRET_ENV, truncate};
 
 /// Name of the tool that writes to a job's notes.
@@ -21,6 +22,10 @@ pub const NOTE: &str = "note";
 pub const SEARCH_JOURNAL: &str = "search_journal";
 pub const USE_SKILL: &str = "use_skill";
 pub const PROPOSE_CHANGE: &str = "propose_change";
+
+/// The lists only the owner edits, in the data folder.
+pub const SAFE_COMMANDS: &str = "safe-commands.txt";
+pub const SAFE_FOLDERS: &str = "safe-folders.txt";
 
 const MAX_OUTPUT_CHARS: usize = 16_000;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
@@ -33,6 +38,8 @@ const SHELL_SYNTAX: &[char] = &[
 
 pub struct Tools {
     safe_commands: Vec<SafeCommand>,
+    /// The real paths of the folders and files she may read.
+    safe_folders: Vec<PathBuf>,
     /// Wren's own secret values, blanked out of everything the tools return.
     secrets: Vec<String>,
 }
@@ -41,16 +48,29 @@ pub struct Tools {
 #[derive(Debug, PartialEq)]
 struct SafeCommand {
     words: Vec<String>,
-    /// Written as `=command`: no further arguments are allowed.
-    exact: bool,
+    extra: Extra,
+}
+
+/// What may follow the words of a safe command.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Extra {
+    /// Written as `=command`.
+    Nothing,
+    /// Names and paths, but no options: an option can turn a harmless command
+    /// into one that prints a secret or reaches another server.
+    Names,
+    /// Written as `command *`.
+    Anything,
 }
 
 impl Tools {
-    /// Loads the safe list. A missing file means no command is allowed.
-    pub fn load(safe_list: &Path, secrets: Vec<String>) -> Self {
-        let text = std::fs::read_to_string(safe_list).unwrap_or_default();
+    /// Loads the owner's two lists. What is not on them is not allowed, so a
+    /// missing file allows nothing.
+    pub fn load(data_dir: &Path, secrets: Vec<String>) -> Self {
+        let list = |name| std::fs::read_to_string(data_dir.join(name)).unwrap_or_default();
         Self {
-            safe_commands: parse_safe_list(&text),
+            safe_commands: parse_safe_list(&list(SAFE_COMMANDS)),
+            safe_folders: parse_safe_folders(&list(SAFE_FOLDERS)),
             secrets,
         }
     }
@@ -72,7 +92,8 @@ impl Tools {
             ),
             ToolSpec::function(
                 "read_file",
-                "Read a text file on the server.",
+                "Read a text file on the server, in the folders the owner allows. \
+                 What looks like a password or a key is replaced by [redacted].",
                 json!({
                     "type": "object",
                     "properties": {
@@ -170,19 +191,38 @@ impl Tools {
     pub fn run(&self, name: &str, arguments: &str) -> String {
         let result = match name {
             "shell" => string_argument(arguments, "command").and_then(|c| self.shell(&c)),
-            "read_file" => string_argument(arguments, "path").and_then(|p| read_file(&p)),
+            "read_file" => string_argument(arguments, "path").and_then(|p| self.read_file(&p)),
             other => Err(format!("unknown tool '{other}'")),
         };
-        match result {
-            Ok(output) => truncate(&self.redact(output), MAX_OUTPUT_CHARS),
-            Err(error) => format!("error: {error}"),
-        }
+        let output = result.unwrap_or_else(|error| format!("error: {error}"));
+        // Before cutting: half a secret would not be recognised.
+        truncate(&self.without_secrets(output), MAX_OUTPUT_CHARS)
     }
 
-    fn redact(&self, output: String) -> String {
-        self.secrets.iter().fold(output, |text, secret| {
-            text.replace(secret.as_str(), "[redacted]")
-        })
+    fn without_secrets(&self, output: String) -> String {
+        let output = self.secrets.iter().fold(output, |text, secret| {
+            text.replace(secret.as_str(), REDACTED)
+        });
+        redact(&output)
+    }
+
+    fn read_file(&self, path: &str) -> Result<String, String> {
+        // Everything below is about the file a symlink leads to.
+        let real = Path::new(path)
+            .canonicalize()
+            .map_err(|error| format!("could not open '{path}': {error}"))?;
+        if !self.safe_folders.iter().any(|safe| real.starts_with(safe)) {
+            return Err(format!(
+                "'{path}' is not in a folder the owner allows, so it was not read. \
+                 The owner can add its folder to {SAFE_FOLDERS}"
+            ));
+        }
+        if is_secret_file(Path::new(path)) || is_secret_file(&real) {
+            return Err(format!(
+                "'{path}' looks like a secret or key file, so it was not read"
+            ));
+        }
+        read_text(&real).map_err(|error| format!("could not read '{path}': {error}"))
     }
 
     fn shell(&self, command: &str) -> Result<String, String> {
@@ -195,7 +235,8 @@ impl Tools {
         let words: Vec<&str> = command.split_whitespace().collect();
         if !self.is_safe(&words) {
             return Err(format!(
-                "'{command}' is not on the owner's safe list, so it was not run"
+                "'{command}' is not on the owner's safe list, so it was not run. \
+                 Options need to be on the list too"
             ));
         }
         run_command(&words)
@@ -204,30 +245,50 @@ impl Tools {
     fn is_safe(&self, words: &[&str]) -> bool {
         !words.is_empty()
             && self.safe_commands.iter().any(|safe| {
-                let length_fits = if safe.exact {
-                    safe.words.len() == words.len()
-                } else {
-                    safe.words.len() <= words.len()
+                let Some((start, extra)) = words.split_at_checked(safe.words.len()) else {
+                    return false;
                 };
-                length_fits && safe.words.iter().zip(words).all(|(a, b)| a == b)
+                let extra_fits = match safe.extra {
+                    Extra::Nothing => extra.is_empty(),
+                    Extra::Names => !extra.iter().any(|word| word.starts_with('-')),
+                    Extra::Anything => true,
+                };
+                extra_fits && safe.words == start
             })
     }
 }
 
-/// One command prefix per line, or `=command` to allow exactly that command.
-/// Blank lines and `#` comments are skipped.
-fn parse_safe_list(text: &str) -> Vec<SafeCommand> {
+/// The lines of a list, without blank ones and `#` comments.
+fn entries(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
+/// One absolute path per line. One that does not exist allows nothing.
+fn parse_safe_folders(text: &str) -> Vec<PathBuf> {
+    entries(text)
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .filter_map(|path| path.canonicalize().ok())
+        .collect()
+}
+
+/// One command per line. Names and paths may follow it. `=command` allows
+/// nothing more, and `command *` allows options too.
+fn parse_safe_list(text: &str) -> Vec<SafeCommand> {
+    entries(text)
         .map(|line| {
-            let (exact, command) = match line.strip_prefix('=') {
-                Some(command) => (true, command),
-                None => (false, line),
+            let (extra, command) = if let Some(command) = line.strip_prefix('=') {
+                (Extra::Nothing, command)
+            } else if let Some(command) = line.strip_suffix(" *") {
+                (Extra::Anything, command)
+            } else {
+                (Extra::Names, line)
             };
             SafeCommand {
                 words: command.split_whitespace().map(str::to_owned).collect(),
-                exact,
+                extra,
             }
         })
         // A bare "=" has no words and allows nothing.
@@ -309,26 +370,15 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<String
     })
 }
 
-fn read_file(path: &str) -> Result<String, String> {
-    let path = Path::new(path);
-    // Check where a symlink leads as well as the name that was asked for.
-    let real_path = path.canonicalize();
-    if is_secret_file(path) || real_path.is_ok_and(|real| is_secret_file(&real)) {
-        return Err(format!(
-            "'{}' looks like a secret or key file, so it was not read",
-            path.display()
-        ));
-    }
+fn read_text(path: &Path) -> std::io::Result<String> {
     // Opening a pipe or a device could block the worker forever.
-    if std::fs::metadata(path).is_ok_and(|found| !found.is_file()) {
-        return Err(format!("'{}' is not a regular file", path.display()));
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("it is not a regular file"));
     }
-    let file = std::fs::File::open(path)
-        .map_err(|error| format!("could not open '{}': {error}", path.display()))?;
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("could not read '{}': {error}", path.display()))?;
+    std::fs::File::open(path)?
+        .take(MAX_FILE_BYTES)
+        .read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -359,12 +409,18 @@ pub fn is_secret_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tools, is_secret_file, parse_safe_list};
+    use super::{SAFE_FOLDERS, Tools, is_secret_file, parse_safe_folders, parse_safe_list};
     use std::path::Path;
 
     fn tools(safe_list: &str) -> Tools {
         Tools {
             safe_commands: parse_safe_list(safe_list),
+            // The tests keep their files in these two.
+            safe_folders: parse_safe_folders(&format!(
+                "{}\n{}",
+                std::env::temp_dir().display(),
+                env!("CARGO_MANIFEST_DIR")
+            )),
             secrets: vec!["s3cret-key".to_owned()],
         }
     }
@@ -388,11 +444,11 @@ mod tests {
     #[test]
     fn her_own_secrets_are_blanked_out_of_tool_output() {
         let path = std::env::temp_dir().join(format!("wren-redact-{}", std::process::id()));
-        std::fs::write(&path, "key: s3cret-key!").expect("write");
+        std::fs::write(&path, "key: s3cret-key!\nDB_PASSWORD=x").expect("write");
         let arguments = serde_json::json!({ "path": path }).to_string();
         let output = tools("").run("read_file", &arguments);
         std::fs::remove_file(&path).expect("clean up");
-        assert_eq!(output, "key: [redacted]!");
+        assert_eq!(output, "key: [redacted]!\nDB_PASSWORD=[redacted]");
     }
 
     #[cfg(unix)]
@@ -416,13 +472,69 @@ mod tests {
     }
 
     #[test]
-    fn a_listed_prefix_allows_extra_arguments() {
-        let tools = tools("git status\ndf");
-        assert!(tools.is_safe(&["git", "status", "--short"]));
-        assert!(tools.is_safe(&["df", "-h"]));
+    fn a_listed_command_allows_more_names_but_options_only_with_a_star() {
+        let tools = tools("git status\ndf *\ndu -sh\nsystemctl status\n *\n");
+        assert!(tools.is_safe(&["git", "status", "src"]));
+        assert!(!tools.is_safe(&["git", "status", "--short"]));
+        assert!(tools.is_safe(&["df"]));
+        assert!(tools.is_safe(&["df", "-h", "/srv"]));
+        assert!(tools.is_safe(&["du", "-sh", "/srv"]));
+        // Prints the file in its error message.
+        assert!(!tools.is_safe(&["du", "-sh", "--files0-from=/srv/app/.env"]));
+        // Connects to another server.
+        assert!(!tools.is_safe(&["systemctl", "status", "-H", "example.com"]));
+        assert!(!tools.is_safe(&["systemctl", "status", "nginx", "-Hexample.com"]));
         assert!(!tools.is_safe(&["git", "push"]));
         assert!(!tools.is_safe(&["git"]));
         assert!(!tools.is_safe(&[]));
+    }
+
+    #[test]
+    fn the_example_list_has_no_known_holes() {
+        let tools = tools(include_str!("../../docs/safe-commands.example.txt"));
+        assert!(tools.is_safe(&["df", "-h"]));
+        assert!(tools.is_safe(&["systemctl", "status", "nginx"]));
+        for command in [
+            "du -sh --files0-from=/srv/app/.env",
+            "systemctl status -H example.com",
+            "systemctl list-units --host=example.com",
+            "git status --pathspec-from-file=/srv/app/.env",
+            "docker ps -a --format x",
+            "ps aux e",
+        ] {
+            let words: Vec<&str> = command.split(' ').collect();
+            assert!(!tools.is_safe(&words), "{command}");
+        }
+    }
+
+    #[test]
+    fn files_outside_the_allowed_folders_are_not_read() {
+        let root = std::env::temp_dir().join(format!("wren-folders-{}", std::process::id()));
+        let (open, closed) = (root.join("open"), root.join("open-not"));
+        let list = format!("# mine\n{}\nrelative\n/no/such/folder\n", open.display());
+        for folder in [&open, &closed] {
+            std::fs::create_dir_all(folder).expect("create");
+            std::fs::write(folder.join("a.txt"), "hello").expect("write");
+        }
+        std::fs::write(root.join(SAFE_FOLDERS), list).expect("write");
+        let read = |tools: &Tools, path: &Path| {
+            tools.run(
+                "read_file",
+                &serde_json::json!({ "path": path }).to_string(),
+            )
+        };
+        let tools = Tools::load(&root, Vec::new());
+        let inside = read(&tools, &open.join("a.txt"));
+        let beside = read(&tools, &closed.join("a.txt"));
+        let sneaky = read(&tools, &open.join("..").join("open-not").join("a.txt"));
+        std::fs::remove_file(root.join(SAFE_FOLDERS)).expect("remove");
+        let without_a_list = read(&Tools::load(&root, Vec::new()), &open.join("a.txt"));
+        std::fs::remove_dir_all(&root).expect("clean up");
+
+        assert_eq!(inside, "hello");
+        for refused in [beside, sneaky, without_a_list] {
+            assert!(refused.contains("not in a folder"), "{refused}");
+        }
     }
 
     #[test]
@@ -477,8 +589,12 @@ mod tests {
                 .contains("name = \"wren\"")
         );
 
-        let output = tools("").run("read_file", r#"{"path":"/home/me/.ssh/config"}"#);
-        assert!(output.contains("was not read"), "{output}");
+        let path = std::env::temp_dir().join(format!("wren-{}.env", std::process::id()));
+        std::fs::write(&path, "A=1").expect("write");
+        let arguments = serde_json::json!({ "path": path }).to_string();
+        let output = tools("").run("read_file", &arguments);
+        std::fs::remove_file(&path).expect("clean up");
+        assert!(output.contains("looks like a secret"), "{output}");
     }
 
     #[test]

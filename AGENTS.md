@@ -16,7 +16,7 @@ These keep her tiny. Do not add anything that breaks them.
 - No rewriting her own code, and no general self-improvement beyond memory and skills about the owner and the environment.
 - Nothing runs on the owner's own PC. The VPS does the work.
 - No secrets, tokens or passwords in memory, skills or the repo.
-- She never edits `data/safe-commands.txt`. Only the owner does.
+- She never edits `data/safe-commands.txt` or `data/safe-folders.txt`. Only the owner does.
 
 ## How work is done
 
@@ -32,6 +32,9 @@ These keep her tiny. Do not add anything that breaks them.
 - **Provider: OpenRouter** by default, set through `WREN_API_BASE`, `WREN_API_KEY` and `WREN_MODEL` (2026-11-11).
 - **HTTP: blocking `ureq`**, no async runtime (2026-11-11).
 - **Shell tool: no shell.** Commands are split on whitespace and started directly, and must match a prefix in `data/safe-commands.txt`. A line starting with `=` allows exactly that command.
+- **Options have to be allowed too** (2026-12-23). After a listed command only names and paths may follow, unless its line ends with ` *`: `du --files0-from` prints any file, and `systemctl -H` connects to another server.
+- **She reads files only in the folders of `data/safe-folders.txt`** (2026-12-23). Without that file she reads none. The check is on the real path, after symlinks.
+- **Secrets are blanked out of every tool result** (2026-12-23), in `src/agent/redact.rs`: named values, passwords in URLs, private keys and keys of well-known services. It is a safety net, not a guarantee.
 - **`wren ask` goes through the queue** (2026-11-11). It adds a job row and waits; only the daemon runs jobs.
 - **A job cut off by a restart goes on from its last step** (2026-12-23), saved in `data/jobs/<id>/progress.json`. It is given up on only after 3 starts without getting any further. A failed job keeps its progress for `wren job retry`.
 - **One lane per kind of job** (2026-12-23): a question, an investigation and a watch check can run at the same time, so an hour of digging does not block a question.

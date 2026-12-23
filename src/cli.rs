@@ -50,7 +50,7 @@ Options:
   -h, --help      Print this help
 
 Settings (environment variables, or lines in <data>/wren.env, which `wren ui` writes):
-  WREN_DATA_DIR      Folder for wren.db, safe-commands.txt and job logs [default: data]
+  WREN_DATA_DIR      Folder for wren.db, the safe lists and job logs [default: data]
   WREN_API_KEY       Key for the model API (daemon)
   WREN_MODEL         Model name, as the provider spells it (daemon)
   WREN_API_BASE      OpenAI-compatible base URL [default: https://openrouter.ai/api/v1]
