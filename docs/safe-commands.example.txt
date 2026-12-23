@@ -2,8 +2,8 @@
 # server and edit it there. Only the owner edits that file.
 #
 # One command per line. It runs when its first words match a line here.
-#   git status      names and paths may follow, but no options:
-#                   "git status src" runs, "git status --short" does not
+#   du -sh          names and paths may follow, but no options:
+#                   "du -sh /srv" runs, "du -sh -L /srv" does not
 #   =ss -tlnp       exactly this, and nothing after it
 #   df *            anything may follow, options too
 # Use "*" only when no option of that command can change something, print a
@@ -34,6 +34,10 @@ systemctl list-timers
 =ps aux
 ls *
 du -sh
-git status
-=docker ps
-=docker ps -a
+
+# Git needs to be told which repository, so write one line for each. See
+# docs/DEPLOY.md for what else it needs.
+# =git -C /srv/myapp status
+
+# Left out on purpose: docker. It works only for members of the docker group,
+# who can do anything root can.

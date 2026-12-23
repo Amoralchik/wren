@@ -13,7 +13,7 @@ She remembers facts about you and the server, and saves the steps of tasks that 
 
 One Rust binary, one SQLite file, no agent framework, no open ports. She works with any OpenAI-compatible API that supports tool calls, OpenRouter by default.
 
-> **Status: early.** Developed and used on Windows so far. The systemd setup is written but has not been tried on a real server yet.
+> **Status: early.** Developed and used on Windows so far. The systemd setup has been rehearsed in a Debian 12 container, but not on a real server yet.
 
 ## A look around
 

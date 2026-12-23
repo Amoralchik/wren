@@ -119,7 +119,7 @@ Rules:
 
 ## Build phases
 
-Ten small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
+Eleven small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
 
 | # | Phase | What gets built | Done when |
 | --- | --- | --- | --- |
@@ -133,6 +133,7 @@ Ten small phases, one pull request each, and Wren is usable from phase 1. Do not
 | 7 | Skills | Skill proposals after a job, skill index, matching at job start | The second run of a repeated task uses the saved skill |
 | 8 | Environment review | A weekly job that reads the journal and proposes server or deploy improvements | One proposal is approved, applied, and logged with its diff |
 | 9 | Hardening (added on 2026-12-23) | Options on the safe list, a list of readable folders, secrets blanked out of tool results, a warning about orders in what she reads | A command or a file read that would show a fake password does not |
+| 10 | Deploy rehearsal (added on 2026-12-23) | The deploy guide followed in a Debian container with systemd, and its mistakes fixed | Every step of the guide works as written, and she survives a crash and a restart there |
 
 Phases 0 to 3 are the core. If you stop there you already have a working remote agent. Phases 6 to 8 are what make her yours.
 
