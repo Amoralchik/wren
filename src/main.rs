@@ -11,6 +11,7 @@ mod memory;
 mod review;
 mod settings;
 mod skills;
+mod spending;
 mod suggestions;
 mod ui;
 mod watches;

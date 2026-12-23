@@ -17,6 +17,7 @@ use crate::jobs::queue::{FAILED, Job, Kind, Queue, RUNNING, after_command};
 use crate::memory;
 use crate::settings;
 use crate::skills;
+use crate::spending::{self, Limits};
 use crate::suggestions;
 use crate::watches;
 
@@ -45,6 +46,7 @@ const HELP: &str = "Send me a question about the server and I will look into it 
     /memory - what I remember\n\
     /skills - tasks I have saved steps for. /skill <name> shows them\n\
     /status - the latest jobs\n\
+    /spending - what I cost, and the limits\n\
     /help - this message";
 
 pub struct Telegram {
@@ -121,6 +123,7 @@ enum Action<'a> {
     Ignore,
     Help,
     Status,
+    Spending,
     Memory,
     Skills,
     Skill(&'a str),
@@ -145,6 +148,7 @@ fn action(owner_id: i64, message: &Incoming) -> Action<'_> {
         None | Some("") => Action::NotText,
         Some("/start" | "/help") => Action::Help,
         Some("/status") => Action::Status,
+        Some("/spending") => Action::Spending,
         Some("/watches") => Action::Watches,
         Some("/memory") => Action::Memory,
         Some("/skills" | "/skill") => Action::Skills,
@@ -195,7 +199,8 @@ impl Telegram {
     pub fn deliver(&self, queue: &Queue) -> Infallible {
         keep_going("deliver", DELIVER_WAIT, || {
             self.deliver_finished(queue)?;
-            self.deliver_suggestions(queue)
+            self.deliver_suggestions(queue)?;
+            self.deliver_spending_news(queue)
         })
     }
 
@@ -250,6 +255,9 @@ impl Telegram {
                 Some(text) => truncate(&text, MAX_LONG_CHARS),
                 None => "There is no such skill. /skills shows their names.".to_owned(),
             },
+            Action::Spending => Limits::from_settings()
+                .and_then(|limits| spending::overview(queue, limits))
+                .unwrap_or_else(|error| error),
             Action::Status => status(&queue.list(STATUS_JOBS)?),
             Action::Job(kind, request) => {
                 match queue.enqueue_message(request, message.message_id, kind)? {
@@ -282,6 +290,21 @@ impl Telegram {
             queue.mark_delivered(job.id)?;
         }
         Ok(())
+    }
+
+    /// Says once that a spending limit is used up, so silence is no riddle.
+    fn deliver_spending_news(&self, queue: &Queue) -> Result<(), String> {
+        let Some((key, news)) = spending::unsent_news(queue)? else {
+            return Ok(());
+        };
+        match self.send_text(None, &news) {
+            Ok(()) => {}
+            Err(CallError::Rejected(error)) => {
+                eprintln!("spending: Telegram refused the news: {error}");
+            }
+            Err(CallError::Failed(error)) => return Err(error),
+        }
+        spending::mark_sent(queue, &key)
     }
 
     /// Sends each suggestion with two buttons to judge it.

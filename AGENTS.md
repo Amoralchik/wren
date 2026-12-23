@@ -28,7 +28,7 @@ These keep her tiny. Do not add anything that breaks them.
 ## Decisions on record
 
 - **Language: Rust** (2026-11-11). This overrides the TypeScript assumption in the original plan doc.
-- **Model provider: an OpenAI-compatible API**, behind one small model interface (2026-11-11). Exact provider, model and cost cap are still open.
+- **Model provider: an OpenAI-compatible API**, behind one small model interface (2026-11-11). Exact provider and model are still open.
 - **Provider: OpenRouter** by default, set through `WREN_API_BASE`, `WREN_API_KEY` and `WREN_MODEL` (2026-11-11).
 - **HTTP: blocking `ureq`**, no async runtime (2026-11-11).
 - **Shell tool: no shell.** Commands are split on whitespace and started directly, and must match a prefix in `data/safe-commands.txt`. A line starting with `=` allows exactly that command.
@@ -47,6 +47,7 @@ These keep her tiny. Do not add anything that breaks them.
 - **She changes the server only through approved edits to one text file** (2026-12-23), in `src/changes.rs`. She suggests whole lines to replace, the owner sees all of them, and only then are they written. Commands are never part of a suggestion: they go in the report for the owner to run. Her data folder, program and service file are off limits, so she cannot lift her own limits. The old file and the diff are kept in `data/changes`.
 - **Schedules are in the server's local time** (2026-12-23), parsed by our own code in `src/watches/schedule.rs`. Runs missed while she was down count as one.
 - **A used-up budget ends in an answer** (2026-12-23): one last model call, without tools, sums up what was found.
+- **Daily and monthly spending limits** (2026-12-23), in `src/spending.rs`: $5 and $30 by default, in the server's local time. Every answered model call is counted as it happens, looking back included. When a limit is reached, a running job sums up, new questions and tasks fail with the reason, and watches, scheduled reviews and looking back wait. The owner is told once. The limits are read before every call, so raising one in `data/wren.env` helps at once.
 - **Telegram: long polling, no webhook** (2026-12-23), so the VPS opens no port. Results still to be sent are tracked in the job table and survive restarts.
 - **Settings are `WREN_*` environment variables or lines in `data/wren.env`** (2026-12-23). The environment wins. The file is private to her user and written by `wren ui`. Commands do not inherit her secrets, and tool results have their values blanked out.
 - **Terminal UI: `wren ui`, with `ratatui`** (2026-12-23), asked for by the owner. It is for settings and chats only, uses the job queue like everything else, and starts a daemon only when none is running. Still no web dashboard.

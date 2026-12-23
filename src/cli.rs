@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::jobs::queue::{DONE, FAILED, Job, Kind, Queue};
 use crate::jobs::worker;
-use crate::{daemon, memory, review, skills, suggestions, ui, watches};
+use crate::{daemon, memory, review, skills, spending, suggestions, ui, watches};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const POLL_WAIT: Duration = Duration::from_millis(500);
@@ -43,6 +43,7 @@ Commands:
   job list            Show the latest jobs
   job show <id>       Show one job in full
   job retry <id>      Let a failed job go on where it stopped
+  spending            Show what the model calls cost, and the limits
   daemon              Run the worker that does the jobs, and the Telegram bot
 
 Options:
@@ -59,6 +60,8 @@ Settings (environment variables, or lines in <data>/wren.env, which `wren ui` wr
   WREN_MAX_COST_USD  Dollars allowed per job [default: 0.25]
   WREN_INVESTIGATE_MAX_TURNS, _MAX_SECONDS, _MAX_COST_USD
                      The same limits for an investigation [default: 100, 3600, 2.00]
+  WREN_DAILY_LIMIT_USD, WREN_MONTHLY_LIMIT_USD
+                     Dollars allowed for all jobs together [default: 5.00, 30.00]
   WREN_REVIEW        When to review the server, as cron, or 'off' [default: 0 9 * * 1]
   WREN_TELEGRAM_TOKEN     Bot token from @BotFather (daemon; leave both out for no bot)
   WREN_TELEGRAM_OWNER_ID  Your numeric Telegram user ID, the only one she answers";
@@ -81,6 +84,7 @@ enum Command {
     JobList,
     JobShow(i64),
     JobRetry(i64),
+    Spending,
     Daemon,
     Version,
     Help,
@@ -129,6 +133,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Command {
             },
             _ => Command::Invalid(JOB_USAGE.to_owned()),
         },
+        Some("spending") => Command::Spending,
         Some("daemon") => Command::Daemon,
         Some("--version" | "-V") => Command::Version,
         Some("--help" | "-h") | None => Command::Help,
@@ -168,6 +173,7 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
         Command::JobList => job_list(),
         Command::JobShow(id) => job_show(id),
         Command::JobRetry(id) => job_retry(id),
+        Command::Spending => show_spending(),
         Command::Daemon => daemon::run(&crate::data_dir()).map(|never| match never {}),
         Command::Version => {
             println!("wren {VERSION}");
@@ -295,6 +301,12 @@ fn job_retry(id: i64) -> Result<ExitCode, String> {
         return Err(format!("there is no failed job {id}"));
     }
     println!("job {id} queued again");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn show_spending() -> Result<ExitCode, String> {
+    let limits = spending::Limits::from_settings()?;
+    println!("{}", spending::overview(&open_queue()?, limits)?);
     Ok(ExitCode::SUCCESS)
 }
 

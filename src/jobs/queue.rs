@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 /// What changed after phase 2, in order. `PRAGMA user_version` counts how
 /// many of them a database already has.
-const UPGRADES: [&str; 7] = [
+const UPGRADES: [&str; 8] = [
     // Jobs that came in as a Telegram message.
     "ALTER TABLE jobs ADD COLUMN message_id INTEGER;
      ALTER TABLE jobs ADD COLUMN delivered_at INTEGER;",
@@ -78,6 +78,22 @@ const UPGRADES: [&str; 7] = [
     "ALTER TABLE suggestions ADD COLUMN why TEXT;
      CREATE TABLE review (checked_minute INTEGER NOT NULL);
      INSERT INTO review VALUES (CAST(strftime('%s', 'now', 'localtime') AS INTEGER) / 60);",
+    // What model calls cost, starting with what the jobs still know. The
+    // source is the watch of a check, and otherwise the job.
+    "CREATE TABLE spending (
+         day      TEXT    NOT NULL,
+         kind     TEXT    NOT NULL,
+         source   INTEGER NOT NULL,
+         cost_usd REAL    NOT NULL,
+         calls    INTEGER NOT NULL,
+         unpriced INTEGER NOT NULL,
+         PRIMARY KEY (day, kind, source)
+     );
+     INSERT INTO spending
+         SELECT date(coalesce(finished_at, created_at), 'unixepoch', 'localtime'), kind,
+                coalesce(watch_id, id), sum(cost_usd), sum(coalesce(turns, 0)), 0
+         FROM jobs WHERE cost_usd IS NOT NULL GROUP BY 1, 2, 3;
+     CREATE TABLE spending_news (key TEXT PRIMARY KEY);",
 ];
 
 /// How much of a chat the model gets to see again.
@@ -110,7 +126,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Ask => "ask",
             Self::Investigate => "investigate",
@@ -919,9 +935,22 @@ pub mod tests {
         conn.execute_batch(SCHEMA).expect("old schema");
         conn.execute("INSERT INTO jobs (request) VALUES ('old')", [])
             .expect("old job");
+        conn.execute(
+            "INSERT INTO jobs (request, turns, cost_usd, finished_at)
+             VALUES ('paid', 3, 0.25, unixepoch())",
+            [],
+        )
+        .expect("paid job");
 
         let queue = Queue::set_up(conn).expect("upgrade");
         assert_eq!(queue.get(1).expect("get").expect("job").request, "old");
+        let spent: (String, i64, f64) = queue
+            .conn
+            .query_row("SELECT kind, source, cost_usd FROM spending", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .expect("one row");
+        assert_eq!(spent, ("ask".to_owned(), 2, 0.25));
         assert!(
             queue
                 .enqueue_message("new", 5, Kind::Ask)

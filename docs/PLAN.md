@@ -84,6 +84,7 @@ wren/
     skills/         # index, propose
     watches/        # scheduler
     suggestions.rs  # what waits for the owner's word
+    spending.rs     # what model calls cost, and the limits
     changes.rs      # approved edits to files on the server
     review.rs       # weekly environment review
   tests/
@@ -119,7 +120,7 @@ Rules:
 
 ## Build phases
 
-Eleven small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
+Twelve small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
 
 | # | Phase | What gets built | Done when |
 | --- | --- | --- | --- |
@@ -134,12 +135,13 @@ Eleven small phases, one pull request each, and Wren is usable from phase 1. Do 
 | 8 | Environment review | A weekly job that reads the journal and proposes server or deploy improvements | One proposal is approved, applied, and logged with its diff |
 | 9 | Hardening (added on 2026-12-23) | Options on the safe list, a list of readable folders, secrets blanked out of tool results, a warning about orders in what she reads | A command or a file read that would show a fake password does not |
 | 10 | Deploy rehearsal (added on 2026-12-23) | The deploy guide followed in a Debian container with systemd, and its mistakes fixed | Every step of the guide works as written, and she survives a crash and a restart there |
+| 11 | Spending limits (added on 2026-12-23) | Every model call counted, a daily and a monthly limit, `wren spending` and `/spending` | With the day used up no model call is made, and raising the limit lets her go on |
 
 Phases 0 to 3 are the core. If you stop there you already have a working remote agent. Phases 6 to 8 are what make her yours.
 
 ## Open decisions
 
-- [ ] Which model and how to pay for it. Provider type is settled (an OpenAI-compatible API); the exact provider, model and monthly cost cap are still open.
+- [ ] Which model and how to pay for it. Provider type is settled (an OpenAI-compatible API); the exact provider and model are still open. The monthly cost cap is a setting since phase 11, $30 by default.
 - [x] Channel: settled, Telegram bot chat.
 - [ ] Which VPS she lives on, and whether she shares it with other services or gets her own.
 - [ ] What she may do without asking: settled, a safe command list. The first version of the list still needs writing.

@@ -22,6 +22,7 @@ use ratatui::crossterm::execute;
 use crate::jobs::queue::{Chat, Job, Kind as JobKind, Queue, RUNNING, after_command};
 use crate::jobs::worker;
 use crate::settings::{self, FIELDS, Kind};
+use crate::spending::{self, Limits};
 use crate::suggestions::{self, Suggestion};
 use crate::watches::{self, Watch};
 use input::Input;
@@ -73,6 +74,8 @@ struct App {
     /// Lines scrolled down in what she remembers.
     memory_scroll: usize,
 
+    /// Today and this month against the limits.
+    spending: String,
     entries: Vec<Entry>,
     selected: usize,
     /// The next key replaces the whole value: nobody edits half a key.
@@ -147,6 +150,7 @@ impl App {
             suggestions: Vec::new(),
             selected_suggestion: 0,
             memory_scroll: 0,
+            spending: String::new(),
             entries: Vec::new(),
             selected: 0,
             replace: true,
@@ -224,6 +228,9 @@ impl App {
         self.chats = self.queue.chats()?;
         self.watches = watches::list(&self.queue)?;
         self.suggestions = suggestions::waiting(&self.queue)?;
+        self.spending = Limits::from_settings()
+            .and_then(|limits| spending::summary(&self.queue, limits))
+            .unwrap_or_else(|error| error);
         self.selected_suggestion = self
             .selected_suggestion
             .min(self.suggestions.len().saturating_sub(1));
@@ -798,6 +805,7 @@ mod tests {
         assert_eq!(app.screen, Screen::Settings);
         assert!(matches!(&app.notice, Some(Err(error)) if error.contains("model")));
         assert!(screen(&mut app, 100, 24).contains("Not saved yet"));
+        assert!(screen(&mut app, 80, 24).contains("Spent today: $0.00 of"));
 
         // Another daemon holds the folder, so the test starts no real one.
         let lock = std::fs::File::create(dir.join("daemon.lock")).expect("lock file");

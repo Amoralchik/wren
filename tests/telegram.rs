@@ -30,6 +30,8 @@ struct World {
     /// What a check of a watch finds, and how often one ran.
     site: &'static str,
     checks: usize,
+    /// What the provider says a plain question cost.
+    cost: Option<f64>,
     /// The file a review wants to change.
     config: String,
 }
@@ -292,7 +294,11 @@ fn model(body: &str, world: &Mutex<World>) -> Value {
     } else {
         "40% full".to_owned()
     };
-    json!({"choices": [{"message": {"role": "assistant", "content": answer}}]})
+    let cost = world.lock().expect("lock").cost;
+    json!({
+        "choices": [{"message": {"role": "assistant", "content": answer}}],
+        "usage": {"cost": cost},
+    })
 }
 
 fn temp_data_dir(name: &str) -> PathBuf {
@@ -664,5 +670,65 @@ fn a_second_daemon_on_the_same_data_refuses_to_start() {
     assert_eq!(status.code(), Some(1));
 
     drop(first);
+    std::fs::remove_dir_all(&data_dir).expect("clean up");
+}
+
+#[test]
+fn a_used_up_day_pauses_her_until_the_limit_is_raised() {
+    let data_dir = temp_data_dir("spending");
+    std::fs::create_dir_all(&data_dir).expect("create");
+    let limit = |dollars: &str| {
+        let line = format!("WREN_DAILY_LIMIT_USD={dollars}");
+        std::fs::write(data_dir.join("wren.env"), line).expect("write");
+    };
+    let said = |text: &'static str| {
+        move |world: &World| {
+            world
+                .sent
+                .iter()
+                .filter(|(_, body)| body.contains(text))
+                .count()
+        }
+    };
+    limit("0.50");
+    let fake = Fake::start();
+    fake.change(|world| {
+        world.cost = Some(0.5);
+        world.site = "up";
+    });
+    let daemon = fake.daemon(&data_dir);
+
+    fake.message(1, OWNER, "how full is the disk?");
+    fake.wait_for("the answer", |world| answers(world) == 1);
+    fake.wait_for("the news", |world| {
+        said("I am pausing: today's")(world) == 1
+    });
+    fake.message(2, OWNER, "how full is the disk now?");
+    fake.message(3, OWNER, "/watch every 30m is the site up?");
+    fake.wait_for("the refusal", |world| {
+        said("Job 2 failed: today's spending limit of $0.50 is used up")(world) == 1
+    });
+    fake.message(4, OWNER, "/spending");
+    fake.wait_for("the sums", |world| {
+        said("Spent today: $0.50 of $0.50")(world) == 1
+            && said("job 1: how full is the disk?")(world) == 1
+    });
+    // A restart changes nothing.
+    drop(daemon);
+    let daemon = fake.daemon(&data_dir);
+    thread::sleep(Duration::from_secs(3));
+    fake.change(|world| {
+        assert_eq!(world.model_calls, 1, "asked although the money was gone");
+        assert_eq!(world.checks, 0, "checked although the money was gone");
+        assert_eq!(said("I am pausing")(world), 1, "said it twice");
+    });
+
+    // Without another restart.
+    limit("2.00");
+    fake.wait_for("the paused check", |world| world.checks > 0);
+    fake.message(5, OWNER, "how full is the disk today?");
+    fake.wait_for("the second answer", |world| world.model_calls == 2);
+
+    drop(daemon);
     std::fs::remove_dir_all(&data_dir).expect("clean up");
 }

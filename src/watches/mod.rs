@@ -17,6 +17,7 @@ use crate::agent::agent_loop::Outcome;
 use crate::jobs::queue::{Job, Queue, db};
 use crate::jobs::worker;
 use crate::review;
+use crate::spending;
 use schedule::{EXAMPLES, Schedule};
 
 const TICK: Duration = Duration::from_secs(1);
@@ -173,10 +174,14 @@ pub fn run(
     reviews: Option<&Schedule>,
 ) -> Result<Infallible, String> {
     loop {
-        let now = local_minute(queue)?;
-        tick(queue, now)?;
-        if let Some(reviews) = reviews {
-            review::tick(queue, data_dir, reviews, now)?;
+        // What falls due while the money is used up runs once afterwards, as
+        // after any other pause.
+        if !spending::paused(queue)? {
+            let now = local_minute(queue)?;
+            tick(queue, now)?;
+            if let Some(reviews) = reviews {
+                review::tick(queue, data_dir, reviews, now)?;
+            }
         }
         for job_id in forget_old_checks(queue)? {
             worker::remove_files(data_dir, job_id);

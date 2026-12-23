@@ -10,13 +10,14 @@ use std::thread;
 use std::time::Duration;
 
 use crate::agent::Agent;
-use crate::agent::agent_loop::{Outcome, Progress};
+use crate::agent::agent_loop::{Outcome, Progress, Purse};
 use crate::channel::telegram::Telegram;
 use crate::jobs::queue::{Job, Kind, Queue};
 use crate::jobs::worker;
 use crate::memory;
 use crate::review;
 use crate::skills;
+use crate::spending::{self, Limits};
 use crate::suggestions::{self, Target};
 use crate::watches;
 
@@ -25,6 +26,7 @@ const IDLE_WAIT: Duration = Duration::from_secs(1);
 /// Runs until the process is stopped. Returns only on a fatal error.
 pub fn run(data_dir: &Path) -> Result<Infallible, String> {
     let agent = Agent::from_settings(data_dir)?;
+    Limits::from_settings()?;
     let telegram = Telegram::from_settings(data_dir)?;
     let queue = Queue::open(&crate::database_path(data_dir))?;
     let _lock = lock(data_dir)?;
@@ -73,6 +75,12 @@ fn spawn(
 /// keep a long investigation from holding up quick questions.
 fn work(kind: Kind, queue: &Queue, agent: &Agent, data_dir: &Path) -> Result<Infallible, String> {
     loop {
+        // Nobody waits for a check, so it can wait for new money. The owner
+        // hears at once why a question or a task cannot run.
+        if kind == Kind::Watch && spending::paused(queue)? {
+            thread::sleep(IDLE_WAIT);
+            continue;
+        }
         match worker::run_one(queue, kind, &|job| run_job(queue, agent, data_dir, job))? {
             // Only now that the result is stored.
             Some((id, true)) => worker::drop_progress(data_dir, id),
@@ -86,6 +94,10 @@ fn work(kind: Kind, queue: &Queue, agent: &Agent, data_dir: &Path) -> Result<Inf
 /// remembering. On its own thread, so no answer has to wait for it.
 fn look_back(queue: &Queue, agent: &Agent, data_dir: &Path) -> Result<Infallible, String> {
     loop {
+        if spending::paused(queue)? {
+            thread::sleep(IDLE_WAIT);
+            continue;
+        }
         let Some(job) = queue.next_to_reflect()? else {
             thread::sleep(IDLE_WAIT);
             continue;
@@ -97,6 +109,25 @@ fn look_back(queue: &Queue, agent: &Agent, data_dir: &Path) -> Result<Infallible
     }
 }
 
+/// Why nothing may be spent now. Settings or sums that cannot be read are a
+/// reason too: spending without a limit is worse than stopping.
+fn closed(queue: &Queue) -> Option<String> {
+    match Limits::from_settings().and_then(|limits| spending::reached(queue, limits)) {
+        Ok(reached) => reached.map(|reached| reached.reason),
+        Err(error) => Some(format!("could not check the spending limits: {error}")),
+    }
+}
+
+/// Counts a model call. When that fails, the check before the next call most
+/// likely fails as well and stops the job.
+fn spent(queue: &Queue, data_dir: &Path, job: &Job, looking_back: bool, cost: Option<f64>) {
+    if let Err(error) = spending::record(queue, job, looking_back, cost) {
+        let line = format!("could not count ${:.4}: {error}", cost.unwrap_or(0.0));
+        eprintln!("job {}: {line}", job.id);
+        worker::log(data_dir, job.id, &line);
+    }
+}
+
 fn reflect(queue: &Queue, agent: &Agent, data_dir: &Path, job: &Job) -> Result<(), String> {
     memory::journal(data_dir, job)?;
     let not_accepted: Vec<String> = suggestions::not_accepted(queue)?
@@ -104,7 +135,15 @@ fn reflect(queue: &Queue, agent: &Agent, data_dir: &Path, job: &Job) -> Result<(
         .map(|suggestion| suggestion.summary())
         .collect();
     let earlier = queue.earlier_in_chat(job.id)?;
-    let outcome = agent.reflect(job, &earlier, &not_accepted.join("\n"))?;
+    let outcome = agent.reflect(
+        job,
+        &earlier,
+        &not_accepted.join("\n"),
+        &Purse {
+            closed: &|| closed(queue),
+            spent: &|cost| spent(queue, data_dir, job, true, cost),
+        },
+    )?;
 
     let (skills, rest) = skills::read_suggestions(&outcome.answer);
     let facts = memory::read_suggestions(&rest);
@@ -165,7 +204,11 @@ fn run_job(queue: &Queue, agent: &Agent, data_dir: &Path, job: &Job) -> Result<O
     };
     let result = question(queue, data_dir, job).and_then(|question| {
         let earlier = queue.earlier_in_chat(job.id)?;
-        agent.run(job, &question, &earlier, &queue.now()?, &save)
+        let purse = Purse {
+            closed: &|| closed(queue),
+            spent: &|cost| spent(queue, data_dir, job, false, cost),
+        };
+        agent.run(job, &question, &earlier, &queue.now()?, &save, &purse)
     });
 
     match &result {
