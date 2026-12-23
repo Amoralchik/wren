@@ -1,0 +1,254 @@
+//! Agent: her own loop. Build the prompt, call the model, run the tool
+//! calls, repeat until done or over budget.
+
+pub mod agent_loop;
+pub mod model;
+pub mod prompt;
+pub mod tools;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use agent_loop::{Budget, Outcome, Progress, Setup};
+use model::{Message, OpenAiCompatible};
+use tools::{NOTE, PROPOSE_CHANGE, SEARCH_JOURNAL, Tools, USE_SKILL, string_argument};
+
+use crate::jobs::queue::{Job, Kind, Queue};
+use crate::jobs::worker;
+use crate::memory;
+use crate::settings;
+use crate::skills;
+use crate::suggestions;
+
+const DEFAULT_API_BASE: &str = "https://openrouter.ai/api/v1";
+/// The variables that hold Wren's own secrets. Commands never inherit them,
+/// and their values are blanked out of tool results.
+const SECRET_ENV: [&str; 2] = ["WREN_API_KEY", "WREN_TELEGRAM_TOKEN"];
+const LOGGED_RESULT_CHARS: usize = 2_000;
+/// How much of each part of a job is looked back on.
+const REFLECTED_CHARS: usize = 16_000;
+
+/// Quick questions should fail quickly, but an hour of work should survive a
+/// provider that is busy for a few minutes.
+const ASK_WAITS: &[Duration] = &[Duration::from_secs(2), Duration::from_secs(8)];
+const INVESTIGATE_WAITS: &[Duration] = &[
+    Duration::from_secs(2),
+    Duration::from_secs(8),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+];
+
+/// The model, the budgets and the data folder, read once from the settings.
+pub struct Agent {
+    model: OpenAiCompatible,
+    ask: Budget,
+    investigate: Budget,
+    data_dir: PathBuf,
+}
+
+impl Agent {
+    pub fn from_settings(data_dir: &Path) -> Result<Self, String> {
+        let api_key = settings::required("WREN_API_KEY")?;
+        let model_name = settings::required("WREN_MODEL")?;
+        let api_base =
+            settings::get("WREN_API_BASE").unwrap_or_else(|| DEFAULT_API_BASE.to_owned());
+
+        Ok(Self {
+            model: OpenAiCompatible::new(&api_base, api_key, model_name),
+            ask: Budget {
+                turns: settings::number("WREN_MAX_TURNS", 12)?,
+                time: Duration::from_secs(settings::number("WREN_MAX_SECONDS", 120)?),
+                cost_usd: settings::number("WREN_MAX_COST_USD", 0.25)?,
+                retry_waits: ASK_WAITS,
+            },
+            investigate: Budget {
+                turns: settings::number("WREN_INVESTIGATE_MAX_TURNS", 100)?,
+                time: Duration::from_secs(settings::number("WREN_INVESTIGATE_MAX_SECONDS", 3600)?),
+                cost_usd: settings::number("WREN_INVESTIGATE_MAX_COST_USD", 2.0)?,
+                retry_waits: INVESTIGATE_WAITS,
+            },
+            data_dir: data_dir.to_owned(),
+        })
+    }
+
+    /// Runs one job, from its saved progress if it has any. `question` is what
+    /// the model gets to answer, `earlier` holds
+    /// the questions and answers that came before it in the same chat, `now`
+    /// the current time in words. `save` gets the progress after every step.
+    pub fn run(
+        &self,
+        job: &Job,
+        question: &str,
+        earlier: &[(String, String)],
+        now: &str,
+        save: &dyn Fn(&Progress),
+    ) -> Result<Outcome, String> {
+        let log = |line: &str| worker::log(&self.data_dir, job.id, line);
+        // Read per job, so the owner's edits to the safe list apply at once.
+        let tools = Tools::load(
+            &self.data_dir.join("safe-commands.txt"),
+            SECRET_ENV
+                .iter()
+                .filter_map(|name| settings::get(name))
+                .collect(),
+        );
+        let mut specs = Tools::specs();
+        specs.push(Tools::journal_spec());
+        let skills = skills::for_prompt(&self.data_dir);
+        if !skills.is_empty() {
+            specs.push(Tools::skill_spec());
+        }
+        let budget = match job.kind {
+            Kind::Ask | Kind::Watch => &self.ask,
+            Kind::Investigate | Kind::Review => {
+                specs.push(Tools::note_spec());
+                if job.kind == Kind::Review {
+                    specs.push(Tools::propose_spec());
+                }
+                &self.investigate
+            }
+        };
+
+        let system_prompt = prompt::system_prompt(
+            job.kind,
+            now,
+            &(memory::for_prompt(&self.data_dir) + &skills),
+        );
+        let progress = match worker::load_progress(&self.data_dir, job.id) {
+            Some(mut progress) => {
+                log(&format!("going on after {} model call(s)", progress.turns));
+                // The rest is as it was, but the time has moved on.
+                if let Some(first) = progress.messages.first_mut() {
+                    *first = Message::system(&system_prompt);
+                }
+                progress
+            }
+            None => Progress::new(&system_prompt, earlier, question),
+        };
+
+        let run_tool = |name: &str, arguments: &str| {
+            log(&format!("tool {name} {arguments}"));
+            let result = if name == NOTE && job.kind.is_long() {
+                match string_argument(arguments, "text")
+                    .and_then(|text| worker::note(&self.data_dir, job.id, &text))
+                {
+                    Ok(()) => "noted".to_owned(),
+                    Err(error) => format!("error: {error}"),
+                }
+            } else if name == PROPOSE_CHANGE && job.kind == Kind::Review {
+                match self.propose_change(arguments) {
+                    Ok(()) => "sent to the owner, who decides".to_owned(),
+                    Err(error) => format!("error: {error}"),
+                }
+            } else if name == USE_SKILL {
+                match string_argument(arguments, "name") {
+                    Ok(skill) => skills::load(&self.data_dir, skill.trim())
+                        .unwrap_or_else(|| format!("error: there is no skill '{skill}'")),
+                    Err(error) => format!("error: {error}"),
+                }
+            } else if name == SEARCH_JOURNAL {
+                match string_argument(arguments, "words") {
+                    Ok(words) => memory::search_journal(&self.data_dir, &words),
+                    Err(error) => format!("error: {error}"),
+                }
+            } else {
+                tools.run(name, arguments)
+            };
+            log(&format!(
+                "result {}",
+                truncate(&result, LOGGED_RESULT_CHARS)
+            ));
+            result
+        };
+        agent_loop::run(
+            &Setup {
+                model: &self.model,
+                tools: &specs,
+                run_tool: &run_tool,
+                save,
+                budget,
+            },
+            progress,
+        )
+    }
+}
+
+impl Agent {
+    fn propose_change(&self, arguments: &str) -> Result<(), String> {
+        let path = string_argument(arguments, "path")?;
+        let new = string_argument(arguments, "new_text")?;
+        let why = string_argument(arguments, "why")?;
+        // Some models send an empty text for what they leave out.
+        let old = string_argument(arguments, "old_text")
+            .ok()
+            .filter(|old| !old.is_empty());
+        let queue = Queue::open(&crate::database_path(&self.data_dir))?;
+        suggestions::suggest_change(&queue, &self.data_dir, &path, old.as_deref(), &new, &why)
+    }
+
+    /// Looks back on a finished job, and returns what the model wants to
+    /// change in memory. `not_accepted` holds earlier suggestions to leave be.
+    pub fn reflect(
+        &self,
+        job: &Job,
+        earlier: &[(String, String)],
+        not_accepted: &str,
+    ) -> Result<Outcome, String> {
+        let mut parts = Vec::new();
+        let mut part = |title: &str, content: &str| {
+            let content = match content.trim() {
+                "" => "(empty)".to_owned(),
+                content => truncate(content, REFLECTED_CHARS),
+            };
+            parts.push(format!("## {title}\n{content}"));
+        };
+        for file in memory::File::ALL {
+            part(file.name(), &file.load(&self.data_dir));
+        }
+        part("skills", &skills::overview(&self.data_dir));
+        part("Suggested before, do not repeat", not_accepted);
+        for (asked, answered) in earlier.iter().rev().take(2).rev() {
+            part("Earlier in the chat, the owner", asked);
+            part("Earlier in the chat, Wren", answered);
+        }
+        part("The job, from the owner", &job.request);
+        if job.kind.is_long() {
+            part("Wren's notes", &worker::load_notes(&self.data_dir, job.id));
+        }
+        let calls = worker::tool_calls(&self.data_dir, job.id);
+        part("What Wren ran", &calls.join("\n"));
+        for skill in skills::list(&self.data_dir) {
+            // Loaded by this job, so it may need a correction.
+            let loaded = |call: &String| {
+                call.starts_with(USE_SKILL) && call.contains(&format!("\"{}\"", skill.name))
+            };
+            if calls.iter().any(loaded) {
+                let text = skills::load(&self.data_dir, &skill.name).unwrap_or_default();
+                part(&format!("The skill {} that Wren used", skill.name), &text);
+            }
+        }
+        part("Wren's answer", job.answer.as_deref().unwrap_or_default());
+
+        agent_loop::run(
+            &Setup {
+                model: &self.model,
+                tools: &[],
+                run_tool: &|_, _| "error: there are no tools here".to_owned(),
+                save: &|_| {},
+                budget: &self.ask,
+            },
+            Progress::new(prompt::REFLECT, &[], &parts.join("\n\n")),
+        )
+    }
+}
+
+/// Cuts `text` to at most `max` characters and says so when it did.
+pub fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(max).collect();
+    format!("{kept}\n[truncated to {max} characters]")
+}

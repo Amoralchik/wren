@@ -1,0 +1,62 @@
+# AGENTS.md
+
+Rules for any agent (or person) working on this repo. The plan is in [docs/PLAN.md](docs/PLAN.md).
+
+## What Wren is
+
+Wren is a tiny personal agent that lives on one VPS and works for one person. She does three kinds of job: **ask**, **investigate** and **watch**. She keeps memory and skills about the owner and the environment she runs in, and nothing else.
+
+## Scope rules
+
+These keep her tiny. Do not add anything that breaks them.
+
+- No multi-user or team features. One owner only.
+- One channel (Telegram) and one model provider. No plugin marketplace.
+- No web dashboard.
+- No rewriting her own code, and no general self-improvement beyond memory and skills about the owner and the environment.
+- Nothing runs on the owner's own PC. The VPS does the work.
+- No secrets, tokens or passwords in memory, skills or the repo.
+- She never edits `data/safe-commands.txt`. Only the owner does.
+
+## How work is done
+
+- **One phase per pull request.** Branches are named `phase-N-<name>`.
+- **Never start the next phase without the owner's approval.** Finish the phase, show the "done when" check passing, and stop.
+- **Keep it as small as possible.** If a dependency or a file is not needed for the current phase, do not add it.
+- No agent framework. The agent loop is her own code.
+
+## Decisions on record
+
+- **Language: Rust** (2026-11-11). This overrides the TypeScript assumption in the original plan doc.
+- **Model provider: an OpenAI-compatible API**, behind one small model interface (2026-11-11). Exact provider, model and cost cap are still open.
+- **Provider: OpenRouter** by default, set through `WREN_API_BASE`, `WREN_API_KEY` and `WREN_MODEL` (2026-11-11).
+- **HTTP: blocking `ureq`**, no async runtime (2026-11-11).
+- **Shell tool: no shell.** Commands are split on whitespace and started directly, and must match a prefix in `data/safe-commands.txt`. A line starting with `=` allows exactly that command.
+- **`wren ask` goes through the queue** (2026-11-11). It adds a job row and waits; only the daemon runs jobs.
+- **A job cut off by a restart goes on from its last step** (2026-12-23), saved in `data/jobs/<id>/progress.json`. It is given up on only after 3 starts without getting any further. A failed job keeps its progress for `wren job retry`.
+- **One lane per kind of job** (2026-12-23): a question, an investigation and a watch check can run at the same time, so an hour of digging does not block a question.
+- **Watches compare with what the owner was last told** (2026-12-23), not with the check before, so slow drift is noticed. The first check runs at once and reports how things are. Three failed checks in a row are reported once.
+- **She suggests, the owner approves** (2026-12-23). After each finished question or investigation, one extra model call may suggest changes to `data/memory/user.md` or `environment.md`. Nothing is written until the owner approves it in Telegram, `wren ui` or the CLI. Lines that look like secrets are refused.
+- **`data/memory` is its own git repo** (2026-12-23), using the `git` program. Without git, facts are still saved, but not versioned. The journal is not committed.
+- **Skills use the same approval as memory** (2026-12-23), in `src/suggestions.rs`. `data/skills` is its own git repo. A suggested skill is dropped if the owner changed the file since. Skills are at most 3000 characters, so the owner always sees all of what they approve.
+- **The model matches skills, not our code** (2026-12-23). Every job sees each skill's name and its `When:` line, and loads one with `use_skill`.
+- **Reviews are their own kind of job** (2026-12-23), with the budget of an investigation. One runs every Monday at 09:00 (`WREN_REVIEW`, a schedule or `off`), or on `/review` and `wren review`. A week without any job is skipped.
+- **She changes the server only through approved edits to one text file** (2026-12-23), in `src/changes.rs`. She suggests whole lines to replace, the owner sees all of them, and only then are they written. Commands are never part of a suggestion: they go in the report for the owner to run. Her data folder, program and service file are off limits, so she cannot lift her own limits. The old file and the diff are kept in `data/changes`.
+- **Schedules are in the server's local time** (2026-12-23), parsed by our own code in `src/watches/schedule.rs`. Runs missed while she was down count as one.
+- **A used-up budget ends in an answer** (2026-12-23): one last model call, without tools, sums up what was found.
+- **Telegram: long polling, no webhook** (2026-12-23), so the VPS opens no port. Results still to be sent are tracked in the job table and survive restarts.
+- **Settings are `WREN_*` environment variables or lines in `data/wren.env`** (2026-12-23). The environment wins. The file is private to her user and written by `wren ui`. Commands do not inherit her secrets, and tool results have their values blanked out.
+- **Terminal UI: `wren ui`, with `ratatui`** (2026-12-23), asked for by the owner. It is for settings and chats only, uses the job queue like everything else, and starts a daemon only when none is running. Still no web dashboard.
+- **Chats exist in `wren ui` only** (2026-12-23). A job sees the last 10 answered questions of its own chat. `wren ask` and Telegram messages stand alone.
+- **One daemon per data folder** (2026-12-23), enforced with `data/daemon.lock`.
+- **Open source** (2026-12-23), MIT license, at `github.com/Amoralchik/wren`. The public history starts with one commit; the branches from before that stay on the owner's PC and are never pushed. Nothing is pushed until the owner says so.
+
+## Checks
+
+Run all three before calling a phase done:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```

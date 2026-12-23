@@ -1,0 +1,20 @@
+# /etc/systemd/system/wren.service - see docs/DEPLOY.md
+[Unit]
+Description=Wren, a tiny personal agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=wren
+Environment=WREN_DATA_DIR=/var/lib/wren
+ExecStart=/usr/local/bin/wren daemon
+Restart=always
+RestartSec=5
+StateDirectory=wren
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

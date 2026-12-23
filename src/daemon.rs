@@ -1,0 +1,227 @@
+//! The long-running process: one lane of work per kind of job, the
+//! scheduler of the watches, looking back on finished jobs, and two threads
+//! for the channel.
+
+use std::convert::Infallible;
+use std::fs::{File, TryLockError};
+use std::path::Path;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use crate::agent::Agent;
+use crate::agent::agent_loop::{Outcome, Progress};
+use crate::channel::telegram::Telegram;
+use crate::jobs::queue::{Job, Kind, Queue};
+use crate::jobs::worker;
+use crate::memory;
+use crate::review;
+use crate::skills;
+use crate::suggestions::{self, Target};
+use crate::watches;
+
+const IDLE_WAIT: Duration = Duration::from_secs(1);
+
+/// Runs until the process is stopped. Returns only on a fatal error.
+pub fn run(data_dir: &Path) -> Result<Infallible, String> {
+    let agent = Agent::from_settings(data_dir)?;
+    let telegram = Telegram::from_settings(data_dir)?;
+    let queue = Queue::open(&crate::database_path(data_dir))?;
+    let _lock = lock(data_dir)?;
+
+    let recovered = queue.recover_interrupted()?;
+    eprintln!("wren daemon started ({recovered} interrupted job(s) recovered)");
+    match telegram {
+        Some(telegram) => start_channel(telegram, data_dir)?,
+        None => eprintln!("telegram is not set up; jobs come from the command line only"),
+    }
+
+    for kind in [Kind::Investigate, Kind::Watch, Kind::Review] {
+        let agent = Agent::from_settings(data_dir)?;
+        spawn(data_dir, move |queue, data_dir| {
+            work(kind, queue, &agent, data_dir)
+        })?;
+    }
+    let reviews = review::schedule()?;
+    spawn(data_dir, move |queue, data_dir| {
+        watches::run(queue, data_dir, reviews.as_ref())
+    })?;
+    let reflecting = Agent::from_settings(data_dir)?;
+    spawn(data_dir, move |queue, data_dir| {
+        look_back(queue, &reflecting, data_dir)
+    })?;
+    work(Kind::Ask, &queue, &agent, data_dir)
+}
+
+/// Runs a loop on its own thread, with its own database connection.
+fn spawn(
+    data_dir: &Path,
+    run: impl FnOnce(&Queue, &Path) -> Result<Infallible, String> + Send + 'static,
+) -> Result<(), String> {
+    let queue = Queue::open(&crate::database_path(data_dir))?;
+    let data_dir = data_dir.to_owned();
+    thread::spawn(move || {
+        let Err(error) = run(&queue, &data_dir);
+        // Without this part she is only half there, so start over as a whole.
+        eprintln!("wren: {error}");
+        std::process::exit(1);
+    });
+    Ok(())
+}
+
+/// One lane of work: runs jobs of one kind, one at a time. Separate lanes
+/// keep a long investigation from holding up quick questions.
+fn work(kind: Kind, queue: &Queue, agent: &Agent, data_dir: &Path) -> Result<Infallible, String> {
+    loop {
+        match worker::run_one(queue, kind, &|job| run_job(queue, agent, data_dir, job))? {
+            // Only now that the result is stored.
+            Some((id, true)) => worker::drop_progress(data_dir, id),
+            Some((_, false)) => {}
+            None => thread::sleep(IDLE_WAIT),
+        }
+    }
+}
+
+/// Writes finished jobs to the journal, and asks the model what is worth
+/// remembering. On its own thread, so no answer has to wait for it.
+fn look_back(queue: &Queue, agent: &Agent, data_dir: &Path) -> Result<Infallible, String> {
+    loop {
+        let Some(job) = queue.next_to_reflect()? else {
+            thread::sleep(IDLE_WAIT);
+            continue;
+        };
+        // Whatever goes wrong here, the job itself is done.
+        if let Err(error) = reflect(queue, agent, data_dir, &job) {
+            worker::log(data_dir, job.id, &format!("could not look back: {error}"));
+        }
+    }
+}
+
+fn reflect(queue: &Queue, agent: &Agent, data_dir: &Path, job: &Job) -> Result<(), String> {
+    memory::journal(data_dir, job)?;
+    let not_accepted: Vec<String> = suggestions::not_accepted(queue)?
+        .into_iter()
+        .map(|suggestion| suggestion.summary())
+        .collect();
+    let earlier = queue.earlier_in_chat(job.id)?;
+    let outcome = agent.reflect(job, &earlier, &not_accepted.join("\n"))?;
+
+    let (skills, rest) = skills::read_suggestions(&outcome.answer);
+    let facts = memory::read_suggestions(&rest);
+    let found: Vec<(Target, String)> = facts
+        .into_iter()
+        .map(|(file, change)| (Target::Memory(file), change))
+        .chain(
+            skills
+                .into_iter()
+                .map(|(name, text)| (Target::Skill(name), text)),
+        )
+        .collect();
+    worker::log(
+        data_dir,
+        job.id,
+        &format!(
+            "looked back for ${:.4}, {} suggestion(s)",
+            outcome.cost_usd,
+            found.len()
+        ),
+    );
+    for (target, change) in found {
+        if let Err(error) = suggestions::suggest(queue, data_dir, &target, &change) {
+            let line = format!("left out a suggestion for {}: {error}", target.label());
+            worker::log(data_dir, job.id, &line);
+        }
+    }
+    Ok(())
+}
+
+/// What the model gets to answer.
+fn question(queue: &Queue, data_dir: &Path, job: &Job) -> Result<String, String> {
+    if job.kind == Kind::Review {
+        return review::question(queue, data_dir, job);
+    }
+    let Some(watch_id) = job.watch_id else {
+        return Ok(job.request.clone());
+    };
+    watches::get(queue, watch_id)?
+        .map(|watch| watch.question())
+        .ok_or_else(|| "the watch was removed".to_owned())
+}
+
+fn run_job(queue: &Queue, agent: &Agent, data_dir: &Path, job: &Job) -> Result<Outcome, String> {
+    let log = |line: &str| {
+        eprintln!("job {}: {line}", job.id);
+        worker::log(data_dir, job.id, line);
+    };
+    log(&format!("started (attempt {})", job.attempts));
+
+    // Trouble with saving costs work after a restart, but not the job itself.
+    let save = |progress: &Progress| {
+        let saved = worker::save_progress(data_dir, job.id, progress)
+            .and_then(|()| queue.progressed(job.id, progress.turns, progress.cost_usd));
+        if let Err(error) = saved {
+            log(&error);
+        }
+    };
+    let result = question(queue, data_dir, job).and_then(|question| {
+        let earlier = queue.earlier_in_chat(job.id)?;
+        agent.run(job, &question, &earlier, &queue.now()?, &save)
+    });
+
+    match &result {
+        Ok(outcome) => {
+            if job.kind.is_long()
+                && let Err(error) = worker::save_report(data_dir, job, outcome)
+            {
+                log(&error);
+            }
+            log(&format!(
+                "done in {} turn(s), ${:.4}{}",
+                outcome.turns,
+                outcome.cost_usd,
+                outcome
+                    .stopped
+                    .as_ref()
+                    .map(|reason| format!(", stopped early: {reason}"))
+                    .unwrap_or_default()
+            ));
+        }
+        Err(error) => log(&format!("failed: {error}")),
+    }
+    result
+}
+
+/// Makes sure only one daemon uses the data folder: a second one would take
+/// the first one's running job for an interrupted one and run it again.
+fn lock(data_dir: &Path) -> Result<File, String> {
+    let path = data_dir.join("daemon.lock");
+    let file = File::create(&path)
+        .map_err(|error| format!("could not create '{}': {error}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(format!(
+            "another daemon is already running on '{}'",
+            data_dir.display()
+        )),
+        Err(TryLockError::Error(error)) => {
+            Err(format!("could not lock '{}': {error}", path.display()))
+        }
+    }
+}
+
+/// Whether a daemon is working on this data folder right now.
+pub fn is_running(data_dir: &Path) -> bool {
+    File::open(data_dir.join("daemon.lock"))
+        .is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
+fn start_channel(telegram: Telegram, data_dir: &Path) -> Result<(), String> {
+    let telegram = Arc::new(telegram);
+    let database = crate::database_path(data_dir);
+    let (incoming, outgoing) = (Queue::open(&database)?, Queue::open(&database)?);
+
+    let receiver = Arc::clone(&telegram);
+    thread::spawn(move || receiver.receive(&incoming));
+    thread::spawn(move || telegram.deliver(&outgoing));
+    Ok(())
+}

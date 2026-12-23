@@ -1,0 +1,55 @@
+# Wren
+
+A tiny personal agent that lives on one server and works for one person. You message her on Telegram or in the terminal, she works in the background, and she reports back.
+
+- **Ask**: a quick question about the server or a project.
+- **Investigate**: a long task that ends in a written report, and survives restarts.
+- **Watch**: a check on a schedule that stays silent until something changes.
+- **Review**: once a week she looks for things to improve, and suggests them.
+
+She remembers facts about you and the server, and saves the steps of tasks that come back. Nothing is remembered or changed until you approve it.
+
+One Rust binary, one SQLite file, no agent framework, no open ports. She works with any OpenAI-compatible API that supports tool calls, OpenRouter by default.
+
+> **Status: early.** Developed and used on Windows so far. The systemd setup is written but has not been tried on a real server yet.
+
+## Try it
+
+You need Rust 1.98 or newer, a C compiler, `git`, and a key for a model API.
+
+```bash
+cargo run --release -- ui
+```
+
+Fill in the API key and the model, press Ctrl+S, then Tab to chat. Telegram is optional.
+
+She can run no commands until you allow some. Copy the example list and edit it:
+
+```bash
+cp docs/safe-commands.example.txt data/safe-commands.txt
+```
+
+`wren --help` lists all commands and settings. To run her on a server, see [docs/DEPLOY.md](docs/DEPLOY.md).
+
+## What she may do
+
+- **Commands** run only when they match your safe list, and never through a shell. She never edits that list.
+- **Files**: she can read any text file her user can read, except those that look like secrets by name. Run her as a user of her own, as the deploy guide does.
+- **Changes** to a file are shown to you line by line and written only after you approve. The old file and the diff are kept.
+- **Telegram**: only your user ID is answered.
+
+What she reads, including file contents and command output, is sent to the model provider you choose. The checks for secrets catch common cases, not all of them. Model calls cost money; every job has a limit you can set, and watches and weekly reviews run without you asking.
+
+## Contributing
+
+Wren is meant to stay tiny: one owner, one channel, no plugins, no web dashboard. Please read [AGENTS.md](AGENTS.md) before you suggest a feature. These have to pass:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## License
+
+[MIT](LICENSE)

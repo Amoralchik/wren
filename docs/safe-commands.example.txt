@@ -1,0 +1,32 @@
+# Example safe list for Wren. Copy it to data/safe-commands.txt on the
+# server and edit it there. Only the owner edits that file.
+#
+# One command prefix per line. A command runs when its first words match a
+# line here exactly; anything after the prefix is allowed as arguments.
+# So "git status" allows "git status --short" but not "git push".
+# Start a line with "=" to allow exactly that command and nothing after it.
+# List only commands that cannot change anything whatever arguments follow.
+# Commands never go through a shell: no pipes, redirects, quotes or variables.
+
+# Left out on purpose, because some of their flags write or delete:
+# journalctl (--vacuum-*, --rotate), git log (--output=FILE), date and
+# hostname (can set values when run as root). Run Wren as her own
+# unprivileged user so a mistake here stays small.
+
+df
+free
+uptime
+uname -a
+whoami
+systemctl status
+systemctl is-active
+systemctl list-units
+systemctl list-timers
+# Exact, because "ss -K" closes connections and "ps aux e" prints the
+# environment, keys included, of other processes.
+=ss -tlnp
+=ps aux
+ls
+du -sh
+git status
+docker ps

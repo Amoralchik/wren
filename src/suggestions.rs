@@ -1,0 +1,582 @@
+//! Suggested changes to memory, skills and files on the server.
+//!
+//! A suggestion waits in the database until the owner approves it, in the
+//! chat, the UI or on the command line. Every approved one is a git commit in
+//! `<data>/memory` or `<data>/skills`, so it can be looked up and undone.
+//! Files on the server are not hers to version: see `changes`.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
+
+use crate::jobs::queue::{Queue, db};
+use crate::jobs::worker::replace;
+use crate::memory::{self, File};
+use crate::{changes, skills};
+
+const REMEMBERED_ANSWERS: u32 = 20;
+const SKILL_PREFIX: &str = "skills/";
+const SERVER_PREFIX: &str = "file:";
+/// More than this would pile up when the owner does not answer.
+const MAX_WAITING_CHANGES: usize = 3;
+
+/// What a suggestion changes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    Memory(File),
+    /// A skill, by name.
+    Skill(String),
+    /// A file on the server, by its real path.
+    Server(String),
+}
+
+impl Target {
+    /// How it is stored, and named in lists: `user.md` or `skills/<name>`.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Memory(file) => file.name().to_owned(),
+            Self::Skill(name) => format!("{SKILL_PREFIX}{name}"),
+            Self::Server(path) => format!("{SERVER_PREFIX}{path}"),
+        }
+    }
+
+    fn from_label(label: &str) -> Self {
+        if let Some(path) = label.strip_prefix(SERVER_PREFIX) {
+            return Self::Server(path.to_owned());
+        }
+        match label.strip_prefix(SKILL_PREFIX) {
+            Some(name) => Self::Skill(name.to_owned()),
+            None if label == File::User.name() => Self::Memory(File::User),
+            None => Self::Memory(File::Environment),
+        }
+    }
+}
+
+/// A change that waits for the owner's word.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Suggestion {
+    pub id: i64,
+    pub target: Target,
+    /// For memory one line per change, `+ new fact` or `- old fact`. For a
+    /// skill its whole new text. For a file the new lines.
+    pub change: String,
+    /// The skill it would replace, as it was when this was suggested, or the
+    /// lines of the file.
+    pub base: Option<String>,
+    /// The reason for a change to a file, on one line.
+    why: Option<String>,
+}
+
+impl Suggestion {
+    fn from_row(row: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            target: Target::from_label(row.get_ref(1)?.as_str()?),
+            change: row.get(2)?,
+            base: row.get(3)?,
+            why: row.get(4)?,
+        })
+    }
+
+    /// Puts it to the owner as a question.
+    pub fn question(&self) -> String {
+        let (question, about) = match &self.target {
+            Target::Skill(name) if self.base.is_some() => {
+                ("Shall I change the skill", name.as_str())
+            }
+            Target::Server(path) if self.base.is_some() => {
+                ("Shall I change the file", path.as_str())
+            }
+            Target::Server(path) => ("Shall I create the file", path.as_str()),
+            Target::Skill(name) => ("Shall I save these steps as the skill", name.as_str()),
+            Target::Memory(file) => {
+                let has = |sign: char| self.change.lines().any(|line| line.starts_with(sign));
+                let question = match (has('+'), has('-')) {
+                    (true, false) => "Shall I remember this about",
+                    (false, true) => "Shall I forget this about",
+                    _ => "Shall I change what I remember about",
+                };
+                (question, file.about())
+            }
+        };
+        format!("{question} {about}?")
+    }
+
+    /// What would change: the differences, or the whole new text when that is
+    /// shorter. So it always fits in one message, and nothing is approved unseen.
+    pub fn details(&self) -> String {
+        if let Target::Server(_) = self.target {
+            let why = self.why.as_deref().unwrap_or_default();
+            return changes::details(self.base.as_deref(), &self.change, why);
+        }
+        match &self.base {
+            Some(base) => {
+                let diff = skills::diff(base, &self.change);
+                if diff.len() < self.change.len() {
+                    diff
+                } else {
+                    self.whole()
+                }
+            }
+            None => self.whole(),
+        }
+    }
+
+    fn whole(&self) -> String {
+        match self.base {
+            Some(_) => format!("The whole new text:\n{}", self.change),
+            None => self.change.clone(),
+        }
+    }
+
+    /// Whether the lines of `details` are marked `+` and `-`.
+    pub fn is_diff(&self) -> bool {
+        !matches!(self.target, Target::Skill(_)) || self.details() != self.whole()
+    }
+
+    /// One or two lines for the model, so it does not suggest this again.
+    pub fn summary(&self) -> String {
+        let change = match &self.target {
+            Target::Memory(_) => self.change.as_str(),
+            Target::Skill(_) => self.change.lines().next().unwrap_or_default(),
+            Target::Server(_) => self.why.as_deref().unwrap_or_default(),
+        };
+        format!("{}\n{change}", self.target.label())
+    }
+}
+
+/// Stores a suggestion for the owner to judge. Refuses one that could not be
+/// applied, or that was made before and not accepted.
+pub fn suggest(
+    queue: &Queue,
+    data_dir: &Path,
+    target: &Target,
+    change: &str,
+) -> Result<(), String> {
+    let base = match target {
+        Target::Memory(file) => {
+            memory::apply(&file.load(data_dir), change)?;
+            None
+        }
+        Target::Skill(name) => {
+            skills::check(data_dir, name, change)?;
+            skills::load(data_dir, name)
+        }
+        Target::Server(_) => return Err("a change to a file needs a reason".to_owned()),
+    };
+    insert(queue, target, change, base.as_deref(), None)
+}
+
+/// Stores a suggested change to a file on the server, after checking it.
+/// `old` is `None` for a new file.
+pub fn suggest_change(
+    queue: &Queue,
+    data_dir: &Path,
+    path: &str,
+    old: Option<&str>,
+    new: &str,
+    why: &str,
+) -> Result<(), String> {
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    let path = changes::check(data_dir, path, old, new, &why)?;
+    let waiting = waiting(queue)?;
+    let changes = waiting
+        .iter()
+        .filter(|suggestion| matches!(suggestion.target, Target::Server(_)));
+    if changes.count() >= MAX_WAITING_CHANGES {
+        return Err(format!(
+            "{MAX_WAITING_CHANGES} changes wait for the owner already. Put this one in your report"
+        ));
+    }
+    insert(queue, &Target::Server(path), new, old, Some(&why))
+}
+
+fn insert(
+    queue: &Queue,
+    target: &Target,
+    change: &str,
+    base: Option<&str>,
+    why: Option<&str>,
+) -> Result<(), String> {
+    let label = target.label();
+    let known: bool = queue
+        .conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM suggestions
+             WHERE file = ?1 AND (
+                 (change = ?2 AND (?3 OR base IS ?4) AND status IN ('waiting', 'rejected'))
+                 -- Two texts for one skill would overwrite each other.
+                 OR (?3 AND status = 'waiting')))",
+            params![label, change, matches!(target, Target::Skill(_)), base],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    if known {
+        return Err("it was suggested before".to_owned());
+    }
+    queue
+        .conn
+        .execute(
+            "INSERT INTO suggestions (file, change, base, why) VALUES (?1, ?2, ?3, ?4)",
+            params![label, change, base, why],
+        )
+        .map_err(db)?;
+    Ok(())
+}
+
+/// Suggestions the owner has not judged yet, oldest first.
+pub fn waiting(queue: &Queue) -> Result<Vec<Suggestion>, String> {
+    select(queue, "status = 'waiting' ORDER BY id")
+}
+
+/// Those of them that were not sent to the chat yet.
+pub fn unsent(queue: &Queue) -> Result<Vec<Suggestion>, String> {
+    select(queue, "status = 'waiting' AND sent = 0 ORDER BY id")
+}
+
+/// What was suggested lately and not accepted, so it is not suggested again.
+pub fn not_accepted(queue: &Queue) -> Result<Vec<Suggestion>, String> {
+    select(
+        queue,
+        &format!("status <> 'approved' ORDER BY id DESC LIMIT {REMEMBERED_ANSWERS}"),
+    )
+}
+
+fn select(queue: &Queue, condition: &str) -> Result<Vec<Suggestion>, String> {
+    let mut statement = queue
+        .conn
+        .prepare(&format!(
+            "SELECT id, file, change, base, why FROM suggestions WHERE {condition}"
+        ))
+        .map_err(db)?;
+    let suggestions = statement
+        .query_map([], Suggestion::from_row)
+        .map_err(db)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db)?;
+    Ok(suggestions)
+}
+
+pub fn mark_sent(queue: &Queue, id: i64) -> Result<(), String> {
+    queue
+        .conn
+        .execute("UPDATE suggestions SET sent = 1 WHERE id = ?1", params![id])
+        .map_err(db)?;
+    Ok(())
+}
+
+/// Carries out the owner's word on a suggestion. Returns what happened, in
+/// words for the owner.
+pub fn judge(queue: &Queue, data_dir: &Path, id: i64, approve: bool) -> Result<String, String> {
+    // Held while the file changes, so the chat, the UI and the command line
+    // cannot work on it at the same time.
+    let judging = rusqlite::Transaction::new_unchecked(&queue.conn, TransactionBehavior::Immediate)
+        .map_err(db)?;
+    let found = judging
+        .query_row(
+            "SELECT id, file, change, base, why, status FROM suggestions WHERE id = ?1",
+            params![id],
+            |row| Ok((Suggestion::from_row(row)?, row.get::<_, String>(5)?)),
+        )
+        .optional()
+        .map_err(db)?;
+    let Some((suggestion, status)) = found else {
+        return Err(format!("there is no suggestion {id}"));
+    };
+    if status != "waiting" {
+        return Ok(format!("Suggestion {id} was already {status}."));
+    }
+
+    let (status, said) = if approve {
+        let done = match suggestion.target {
+            Target::Server(_) => changes::apply(queue, data_dir, &suggestion),
+            _ => save(data_dir, &suggestion),
+        };
+        match done {
+            Ok(said) => ("approved", said),
+            Err(Refused::Stale(why)) => ("dropped", format!("Not saved: {why}.")),
+            Err(Refused::Trouble(why)) => return Err(why),
+        }
+    } else {
+        (
+            "rejected",
+            "Not saved. I will not suggest it again.".to_owned(),
+        )
+    };
+    judging
+        .execute(
+            "UPDATE suggestions SET status = ?2 WHERE id = ?1",
+            params![id, status],
+        )
+        .map_err(db)?;
+    judging.commit().map_err(db)?;
+    Ok(said)
+}
+
+pub enum Refused {
+    /// Things have changed, so the suggestion makes no sense any more.
+    Stale(String),
+    /// Worth another try, such as a full disk.
+    Trouble(String),
+}
+
+fn save(data_dir: &Path, suggestion: &Suggestion) -> Result<String, Refused> {
+    let (path, text) = match &suggestion.target {
+        Target::Memory(file) => (
+            file.path(data_dir),
+            memory::apply(&file.load(data_dir), &suggestion.change).map_err(Refused::Stale)?,
+        ),
+        Target::Skill(name) => {
+            if skills::load(data_dir, name) != suggestion.base {
+                return Err(Refused::Stale("the skill was changed since".to_owned()));
+            }
+            skills::check(data_dir, name, &suggestion.change).map_err(Refused::Stale)?;
+            (skills::path(data_dir, name), suggestion.change.clone())
+        }
+        Target::Server(_) => return Err(Refused::Stale("it is not hers to save".to_owned())),
+    };
+    let label = suggestion.target.label();
+    // Keeps what the owner changed by hand apart from her change.
+    let by_hand = commit(data_dir, &suggestion.target, "Edited by hand");
+    replace(&path, &text)
+        .map_err(|error| Refused::Trouble(format!("could not save {label}: {error}")))?;
+    let message = format!("{label}: suggestion {}", suggestion.id);
+    let committed = by_hand.and_then(|()| commit(data_dir, &suggestion.target, &message));
+    Ok(match committed {
+        Ok(()) => "Saved. I will use it from the next job on.".to_owned(),
+        Err(error) => format!("Saved, but without a git commit to go back to: {error}"),
+    })
+}
+
+/// Removes a skill, for the owner. Returns whether there was one.
+pub fn remove_skill(queue: &Queue, data_dir: &Path, name: &str) -> Result<bool, String> {
+    let removing =
+        rusqlite::Transaction::new_unchecked(&queue.conn, TransactionBehavior::Immediate)
+            .map_err(db)?;
+    if skills::load(data_dir, name).is_none() {
+        return Ok(false);
+    }
+    let target = Target::Skill(name.to_owned());
+    // The last version stays in the history. Without it, nothing is deleted.
+    commit(data_dir, &target, "Edited by hand")?;
+    std::fs::remove_file(skills::path(data_dir, name))
+        .map_err(|error| format!("could not remove '{name}': {error}"))?;
+    // Goes only when it is empty, so files the owner put there are safe.
+    let _ = std::fs::remove_dir(skills::folder(data_dir).join(name));
+    removing.commit().map_err(db)?;
+    commit(data_dir, &target, &format!("{}: removed", target.label()))?;
+    Ok(true)
+}
+
+/// Commits what changed in memory or in the skills. The journal is left out:
+/// it grows with every job and is never edited.
+fn commit(data_dir: &Path, target: &Target, message: &str) -> Result<(), String> {
+    let (folder, files) = match target {
+        Target::Memory(_) => {
+            let folder = memory::folder(data_dir);
+            let mut files: Vec<&str> = File::ALL.into_iter().map(File::name).collect();
+            files.retain(|name| folder.join(name).exists());
+            (folder, files)
+        }
+        Target::Skill(_) => (skills::folder(data_dir), vec!["."]),
+        Target::Server(_) => return Ok(()),
+    };
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    // Checked here, since git would otherwise use a repository further up.
+    if !folder.join(".git").exists() {
+        git(&folder, &["init", "--quiet"])?;
+    }
+    if files.is_empty() {
+        return Ok(());
+    }
+    git(
+        &folder,
+        &[&["add", "--all", "--"], files.as_slice()].concat(),
+    )?;
+    if git(&folder, &["diff", "--cached", "--quiet"]).is_ok() {
+        return Ok(());
+    }
+    git(&folder, &["commit", "--quiet", "--message", message])
+}
+
+fn git(folder: &Path, arguments: &[&str]) -> Result<(), String> {
+    let output = Command::new("git")
+        .current_dir(folder)
+        // The owner's own git setup must not get in the way here.
+        .args(["-c", "user.name=Wren", "-c", "user.email=wren@localhost"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=.no-hooks",
+        ])
+        .args(["-c", "core.autocrlf=false"])
+        .args(arguments)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("could not run git: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "git {} failed: {}",
+        arguments[0],
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
+/// What waits for an answer, as text. Empty when nothing does.
+pub fn overview(queue: &Queue) -> Result<String, String> {
+    let parts: Vec<String> = waiting(queue)?
+        .iter()
+        .map(|suggestion| {
+            format!(
+                "Suggestion {}: {}\n{}",
+                suggestion.id,
+                suggestion.question(),
+                suggestion.details().trim_end()
+            )
+        })
+        .collect();
+    Ok(parts.join("\n\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::{Target, judge, not_accepted, remove_skill, suggest, waiting};
+    use crate::jobs::queue::Queue;
+    use crate::jobs::queue::tests::memory_queue;
+    use crate::memory::{File, for_prompt};
+    use crate::skills;
+
+    const USER: Target = Target::Memory(File::User);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wren-suggest-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create");
+        dir
+    }
+
+    /// Suggests a change and returns the ID it got.
+    fn suggested(queue: &Queue, dir: &Path, change: &str) -> i64 {
+        suggest(queue, dir, &USER, change).expect("suggests");
+        waiting(queue).expect("list").last().expect("one").id
+    }
+
+    fn commits(dir: &Path, folder: &str) -> Vec<String> {
+        let log = Command::new("git")
+            .current_dir(dir.join(folder))
+            .args(["log", "--format=%s"])
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&log.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn only_an_approved_fact_is_saved_and_committed() {
+        let (queue, dir) = (memory_queue(), temp_dir("judge"));
+        let yes = suggested(&queue, &dir, "+ Lives in Springfield");
+        let no = suggested(&queue, &dir, "+ Hates mornings");
+        assert_eq!(for_prompt(&dir), "");
+
+        judge(&queue, &dir, no, false).expect("rejects");
+        judge(&queue, &dir, yes, true).expect("approves");
+        assert_eq!(File::User.load(&dir), "- Lives in Springfield\n");
+        assert!(for_prompt(&dir).contains("- Lives in Springfield"));
+        assert_eq!(commits(&dir, "memory"), ["user.md: suggestion 1"]);
+
+        // A second word on it changes nothing, and neither is asked again.
+        let again = judge(&queue, &dir, no, true).expect("answers");
+        assert!(again.contains("already rejected"), "{again}");
+        assert!(suggest(&queue, &dir, &USER, "+ Hates mornings").is_err());
+        assert_eq!(not_accepted(&queue).expect("list").len(), 1);
+        assert!(judge(&queue, &dir, 99, true).is_err());
+
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn edits_by_hand_are_kept_apart_and_outdated_suggestions_dropped() {
+        let (queue, dir) = (memory_queue(), temp_dir("hand"));
+        let first = suggested(&queue, &dir, "+ Lives in Shelbyville");
+        judge(&queue, &dir, first, true).expect("approves");
+        let outdated = suggested(
+            &queue,
+            &dir,
+            "- Lives in Shelbyville\n+ Lives in Springfield",
+        );
+        let fine = suggested(&queue, &dir, "+ Speaks French");
+
+        std::fs::write(File::User.path(&dir), "- Lives in Paris\n").expect("edit");
+        let said = judge(&queue, &dir, outdated, true).expect("answers");
+        assert!(said.starts_with("Not saved"), "{said}");
+        judge(&queue, &dir, fine, true).expect("approves");
+        assert_eq!(File::User.load(&dir), "- Lives in Paris\n- Speaks French\n");
+        assert_eq!(
+            commits(&dir, "memory"),
+            [
+                "user.md: suggestion 3",
+                "Edited by hand",
+                "user.md: suggestion 1"
+            ]
+        );
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn a_skill_is_saved_changed_and_removed_on_the_owners_word_only() {
+        let (queue, dir) = (memory_queue(), temp_dir("skill"));
+        let backups = Target::Skill("check-backups".to_owned());
+        let first = "When: asked about backups\n1. ls /srv/backups\n";
+        suggest(&queue, &dir, &backups, first).expect("suggests");
+        // One at a time per skill, or the second would undo the first.
+        assert!(suggest(&queue, &dir, &backups, "When: x\n1. y\n").is_err());
+        let new = waiting(&queue).expect("list").remove(0);
+        assert!(new.question().contains("save these steps"));
+        assert_eq!(new.details(), first);
+        assert!(!new.is_diff());
+        assert_eq!(skills::load(&dir, "check-backups"), None);
+        judge(&queue, &dir, new.id, true).expect("approves");
+        assert_eq!(skills::load(&dir, "check-backups").as_deref(), Some(first));
+
+        let second = "When: asked about backups\n1. ls -l /srv/backups\n";
+        suggest(&queue, &dir, &backups, second).expect("suggests");
+        let change = waiting(&queue).expect("list").remove(0);
+        assert!(change.question().contains("change the skill"));
+        assert!(change.is_diff());
+        assert_eq!(
+            change.details(),
+            "- 1. ls /srv/backups\n+ 1. ls -l /srv/backups"
+        );
+        // The owner edits the file before answering: their text wins.
+        let by_hand = "When: asked about backups\n1. my own way\n";
+        std::fs::write(skills::path(&dir, "check-backups"), by_hand).expect("edit");
+        let said = judge(&queue, &dir, change.id, true).expect("answers");
+        assert!(said.starts_with("Not saved"), "{said}");
+        assert_eq!(
+            skills::load(&dir, "check-backups").as_deref(),
+            Some(by_hand)
+        );
+
+        assert!(remove_skill(&queue, &dir, "check-backups").expect("removes"));
+        assert!(!remove_skill(&queue, &dir, "check-backups").expect("already gone"));
+        assert!(skills::list(&dir).is_empty());
+        assert_eq!(
+            commits(&dir, "skills"),
+            [
+                "skills/check-backups: removed",
+                "Edited by hand",
+                "skills/check-backups: suggestion 1"
+            ]
+        );
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+}
