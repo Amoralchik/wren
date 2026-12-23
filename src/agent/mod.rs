@@ -4,6 +4,7 @@
 pub mod agent_loop;
 pub mod model;
 pub mod prompt;
+mod redact;
 pub mod tools;
 
 use std::path::{Path, PathBuf};
@@ -86,9 +87,9 @@ impl Agent {
         save: &dyn Fn(&Progress),
     ) -> Result<Outcome, String> {
         let log = |line: &str| worker::log(&self.data_dir, job.id, line);
-        // Read per job, so the owner's edits to the safe list apply at once.
+        // Read per job, so the owner's edits to the lists apply at once.
         let tools = Tools::load(
-            &self.data_dir.join("safe-commands.txt"),
+            &self.data_dir,
             SECRET_ENV
                 .iter()
                 .filter_map(|name| settings::get(name))

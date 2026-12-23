@@ -11,6 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::input::Input;
 use super::service::State;
 use super::{App, Screen};
+use crate::agent::tools::{SAFE_COMMANDS, SAFE_FOLDERS};
 use crate::jobs::queue::{DONE, FAILED, Job, Kind as JobKind, RUNNING};
 use crate::memory::File;
 use crate::settings::{FIELDS, Kind};
@@ -465,13 +466,18 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         "Settings file: {}",
         crate::settings::file_path(&app.data_dir).display()
     )];
-    let safe_list = app.data_dir.join("safe-commands.txt");
-    if !safe_list.exists() {
-        facts.push(format!(
-            "She can read files but run no commands yet: there is no {}. \
-             Copy docs/safe-commands.example.txt there to allow some.",
-            safe_list.display()
-        ));
+    for (name, cannot) in [
+        (SAFE_COMMANDS, "run no commands"),
+        (SAFE_FOLDERS, "read no files"),
+    ] {
+        let list = app.data_dir.join(name);
+        if !list.exists() {
+            facts.push(format!(
+                "She can {cannot} yet: there is no {}. Copy docs/{} there to allow some.",
+                list.display(),
+                name.replace(".txt", ".example.txt")
+            ));
+        }
     }
     for fact in facts {
         lines.extend(

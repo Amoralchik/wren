@@ -17,10 +17,13 @@ sudo install target/release/wren /usr/local/bin/wren
 sudo useradd --system --home-dir /var/lib/wren --shell /usr/sbin/nologin wren
 sudo install -d -m 700 -o wren -g wren /var/lib/wren
 sudo install -m 644 docs/safe-commands.example.txt /var/lib/wren/safe-commands.txt
+sudo install -m 644 docs/safe-folders.example.txt /var/lib/wren/safe-folders.txt
 sudo install -m 644 docs/wren.service /etc/systemd/system/wren.service
 ```
 
-`safe-commands.txt` stays owned by root, so she can read it but not write to it. Edit it to taste; changes apply to the next job.
+`safe-commands.txt` lists the commands she may run, and `safe-folders.txt` the folders she may read. Without them she can do neither. Both stay owned by root, so she can read them but not write to them. Edit them to taste; changes apply to the next job.
+
+**Coming from a version without `safe-folders.txt`?** Add it, or she can read no files. In `safe-commands.txt`, a line no longer allows options after it: write out those you need, or end the line with ` *`. The example file explains when that is safe.
 
 ## 3. Start and set up
 

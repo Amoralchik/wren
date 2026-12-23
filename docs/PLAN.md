@@ -91,6 +91,7 @@ wren/
     wren.db
     memory/         # user.md, environment.md, journal/
     skills/         # <name>/SKILL.md
+    safe-commands.txt, safe-folders.txt  # only the owner edits these
     jobs/           # <id>/notes.md, report.md, log, progress.json
     changes/        # log.md, and each file as it was before a change
   AGENTS.md
@@ -118,7 +119,7 @@ Rules:
 
 ## Build phases
 
-Nine small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
+Ten small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
 
 | # | Phase | What gets built | Done when |
 | --- | --- | --- | --- |
@@ -131,6 +132,7 @@ Nine small phases, one pull request each, and Wren is usable from phase 1. Do no
 | 6 | Memory | `user.md`, `environment.md`, journal, reflection step, approve or reject in Telegram, `wren memory show` | A fact approved in one job is used correctly in the next |
 | 7 | Skills | Skill proposals after a job, skill index, matching at job start | The second run of a repeated task uses the saved skill |
 | 8 | Environment review | A weekly job that reads the journal and proposes server or deploy improvements | One proposal is approved, applied, and logged with its diff |
+| 9 | Hardening (added on 2026-12-23) | Options on the safe list, a list of readable folders, secrets blanked out of tool results, a warning about orders in what she reads | A command or a file read that would show a fake password does not |
 
 Phases 0 to 3 are the core. If you stop there you already have a working remote agent. Phases 6 to 8 are what make her yours.
 

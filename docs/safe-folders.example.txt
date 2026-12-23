@@ -1,0 +1,19 @@
+# Example list of folders for Wren. Copy it to data/safe-folders.txt on the
+# server and edit it there. Only the owner edits that file.
+#
+# One absolute path per line, of a folder or a single file. She can read text
+# files in these folders and everything below them, and nothing else. What she
+# reads is sent to your model provider.
+#
+# Even in here she skips files that look like secrets by name, such as .env
+# and *.key, and blanks out passwords and keys she recognises. Neither catches
+# everything, so leave out folders that hold secrets.
+
+/etc/os-release
+/etc/fstab
+/etc/nginx
+/etc/caddy
+/etc/logrotate.d
+/etc/systemd/system
+/var/log
+/srv
