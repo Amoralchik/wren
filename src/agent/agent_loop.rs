@@ -102,6 +102,14 @@ pub struct Outcome {
     pub stopped: Option<String>,
 }
 
+/// The owner's money, across all jobs.
+pub struct Purse<'a> {
+    /// Why no more may be spent, if so. Asked before every model call.
+    pub closed: &'a dyn Fn() -> Option<String>,
+    /// Told what every answered call cost, when the provider says.
+    pub spent: &'a dyn Fn(Option<f64>),
+}
+
 /// What the loop works with.
 pub struct Setup<'a> {
     pub model: &'a dyn Model,
@@ -110,11 +118,19 @@ pub struct Setup<'a> {
     /// Called after every step.
     pub save: &'a dyn Fn(&Progress),
     pub budget: &'a Budget,
+    pub purse: &'a Purse<'a>,
 }
 
 pub fn run(setup: &Setup, mut progress: Progress) -> Result<Outcome, String> {
     let started = Instant::now();
     let seconds_before = progress.seconds;
+    // Not even a call to sum up. The progress stays, so the job can be tried
+    // again later.
+    if progress.answer().is_none()
+        && let Some(reason) = (setup.purse.closed)()
+    {
+        return Err(reason);
+    }
     loop {
         for call in progress.pending_calls() {
             let result = (setup.run_tool)(&call.function.name, &call.function.arguments);
@@ -127,7 +143,9 @@ pub fn run(setup: &Setup, mut progress: Progress) -> Result<Outcome, String> {
         if let Some(answer) = progress.answer() {
             return Ok(progress.outcome(answer, None));
         }
-        if let Some(reason) = over_budget(setup.budget, &progress) {
+        if let Some(reason) =
+            over_budget(setup.budget, &progress).or_else(|| (setup.purse.closed)())
+        {
             return wrap_up(setup, progress, reason);
         }
 
@@ -165,7 +183,10 @@ fn ask(
             may_call_tools,
             timeout: left.clamp(SHORTEST_CALL, LONGEST_CALL),
         }) {
-            Ok(reply) => return Ok(reply),
+            Ok(reply) => {
+                (setup.purse.spent)(reply.cost_usd);
+                return Ok(reply);
+            }
             Err(error) => error,
         };
         let left = time_left.saturating_sub(started.elapsed());
@@ -231,10 +252,10 @@ fn size_of_message(message: &Message) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::time::Duration;
 
-    use super::{Budget, DROPPED, Outcome, Progress, Setup, WRAP_UP, run, shrink};
+    use super::{Budget, DROPPED, Outcome, Progress, Purse, Setup, WRAP_UP, run, shrink};
     use crate::agent::model::{FunctionCall, Message, Model, ModelError, Reply, Request, ToolCall};
 
     /// Replays scripted replies and records what it was sent.
@@ -317,6 +338,17 @@ mod tests {
         budget: &Budget,
         progress: Progress,
     ) -> (Result<Outcome, String>, Vec<Progress>) {
+        go_with_purse(model, budget, progress, f64::INFINITY)
+    }
+
+    /// The same, with this much money left.
+    fn go_with_purse(
+        model: &Scripted,
+        budget: &Budget,
+        progress: Progress,
+        money: f64,
+    ) -> (Result<Outcome, String>, Vec<Progress>) {
+        let left = Cell::new(money);
         let saved = RefCell::new(Vec::new());
         let result = run(
             &Setup {
@@ -325,6 +357,10 @@ mod tests {
                 run_tool: &|name, arguments| format!("ran {name} with {arguments}"),
                 save: &|progress| saved.borrow_mut().push(progress.clone()),
                 budget,
+                purse: &Purse {
+                    closed: &|| (left.get() <= 0.0).then(|| "no money left".to_owned()),
+                    spent: &|cost| left.set(left.get() - cost.unwrap_or(0.0)),
+                },
             },
             progress,
         );
@@ -427,6 +463,25 @@ mod tests {
             let (messages, may_call_tools) = seen.last().expect("a last call");
             assert_eq!(messages.last(), Some(&Message::user(WRAP_UP)));
             assert!(!may_call_tools);
+        }
+    }
+
+    #[test]
+    fn an_empty_purse_ends_the_job_and_starts_no_other() {
+        let start = || Progress::new("system", &[], "question");
+        // Emptied by the first call: one more to sum up, and that is it.
+        let model = Scripted::new(vec![calls(&["a"]), says("so far")]);
+        let (result, saved) = go_with_purse(&model, &budget(), start(), 0.005);
+        let outcome = result.expect("an answer");
+        assert_eq!(outcome.answer, "so far");
+        assert_eq!(outcome.stopped.as_deref(), Some("no money left"));
+
+        // Empty from the start: no call at all, for a new job or an old one.
+        for progress in [start(), saved[1].clone()] {
+            let model = Scripted::new(vec![says("never asked")]);
+            let (result, _) = go_with_purse(&model, &budget(), progress, 0.0);
+            assert_eq!(result.expect_err("refused"), "no money left");
+            assert!(model.seen.borrow().is_empty());
         }
     }
 

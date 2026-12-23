@@ -45,7 +45,7 @@ const fn field(
     }
 }
 
-pub const FIELDS: [Field; 12] = [
+pub const FIELDS: [Field; 14] = [
     field(
         "WREN_API_KEY",
         "API key",
@@ -122,6 +122,20 @@ pub const FIELDS: [Field; 12] = [
         Kind::Dollars,
         "2.00",
         "She writes the report at this cost, when the provider reports costs.",
+    ),
+    field(
+        crate::spending::DAILY,
+        "All jobs: dollars a day",
+        Kind::Dollars,
+        "5.00",
+        "She pauses until tomorrow at this cost, when the provider reports costs.",
+    ),
+    field(
+        crate::spending::MONTHLY,
+        "All jobs: dollars a month",
+        Kind::Dollars,
+        "30.00",
+        "She pauses until next month at this cost, when the provider reports costs.",
     ),
     field(
         "WREN_REVIEW",
@@ -297,6 +311,7 @@ mod tests {
             ("WREN_MAX_TURNS", "0"),
             ("WREN_MAX_SECONDS", "2.5"),
             ("WREN_MAX_COST_USD", "inf"),
+            ("WREN_DAILY_LIMIT_USD", "0"),
             ("WREN_API_BASE", "http://a b"),
             ("WREN_TELEGRAM_TOKEN", "alone"),
             ("WREN_TELEGRAM_OWNER_ID", "@me"),

@@ -398,6 +398,8 @@ fn draw_memory(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = Vec::new();
+    // In a small window the lines below matter more than the gaps.
+    let roomy = area.height >= 28;
     // Two columns for the marker and one for the cursor.
     let width = usize::from(area.width).saturating_sub(LABEL_WIDTH + 3);
     let mut cursor = None;
@@ -432,7 +434,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             cursor = Some((lines.len(), column));
         }
         lines.push(Line::from(vec![label, value]));
-        if matches!(index, 2 | 4 | 7) {
+        if roomy && matches!(index, 2 | 4 | 7 | 10) {
             lines.push(Line::default());
         }
     }
@@ -462,10 +464,13 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
             Line::from("  Not saved yet: press Ctrl+S, or Tab to save and chat.").fg(Color::Yellow),
         );
     }
-    let mut facts = vec![format!(
-        "Settings file: {}",
-        crate::settings::file_path(&app.data_dir).display()
-    )];
+    let mut facts = vec![
+        app.spending.clone(),
+        format!(
+            "Settings file: {}",
+            crate::settings::file_path(&app.data_dir).display()
+        ),
+    ];
     for (name, cannot) in [
         (SAFE_COMMANDS, "run no commands"),
         (SAFE_FOLDERS, "read no files"),

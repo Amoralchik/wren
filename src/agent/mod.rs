@@ -10,7 +10,7 @@ pub mod tools;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agent_loop::{Budget, Outcome, Progress, Setup};
+use agent_loop::{Budget, Outcome, Progress, Purse, Setup};
 use model::{Message, OpenAiCompatible};
 use tools::{NOTE, PROPOSE_CHANGE, SEARCH_JOURNAL, Tools, USE_SKILL, string_argument};
 
@@ -78,6 +78,7 @@ impl Agent {
     /// the model gets to answer, `earlier` holds
     /// the questions and answers that came before it in the same chat, `now`
     /// the current time in words. `save` gets the progress after every step.
+    /// `purse` holds the owner's money.
     pub fn run(
         &self,
         job: &Job,
@@ -85,6 +86,7 @@ impl Agent {
         earlier: &[(String, String)],
         now: &str,
         save: &dyn Fn(&Progress),
+        purse: &Purse,
     ) -> Result<Outcome, String> {
         let log = |line: &str| worker::log(&self.data_dir, job.id, line);
         // Read per job, so the owner's edits to the lists apply at once.
@@ -170,6 +172,7 @@ impl Agent {
                 run_tool: &run_tool,
                 save,
                 budget,
+                purse,
             },
             progress,
         )
@@ -196,6 +199,7 @@ impl Agent {
         job: &Job,
         earlier: &[(String, String)],
         not_accepted: &str,
+        purse: &Purse,
     ) -> Result<Outcome, String> {
         let mut parts = Vec::new();
         let mut part = |title: &str, content: &str| {
@@ -239,6 +243,7 @@ impl Agent {
                 run_tool: &|_, _| "error: there are no tools here".to_owned(),
                 save: &|_| {},
                 budget: &self.ask,
+                purse,
             },
             Progress::new(prompt::REFLECT, &[], &parts.join("\n\n")),
         )

@@ -53,7 +53,7 @@ cp docs/safe-folders.example.txt data/safe-folders.txt
 - **Changes** to a file are shown to you line by line and written only after you approve. The old file and the diff are kept.
 - **Telegram**: only your user ID is answered.
 
-What she reads, including file contents and command output, is sent to the model provider you choose. Passwords and keys she recognises are blanked out first, but that catches common cases, not all of them. Model calls cost money; every job has a limit you can set, and watches and weekly reviews run without you asking.
+What she reads, including file contents and command output, is sent to the model provider you choose. Passwords and keys she recognises are blanked out first, but that catches common cases, not all of them. Model calls cost money; every job has a limit, and so do all jobs together: $5 a day and $30 a month unless you change it. Watches and weekly reviews run without you asking. The limits need a provider that reports what a call cost, as OpenRouter does; set one at the provider as well.
 
 ## Contributing
 
