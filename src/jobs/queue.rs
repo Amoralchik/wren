@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::agent::agent_loop::Outcome;
 use crate::review;
@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 /// What changed after phase 2, in order. `PRAGMA user_version` counts how
 /// many of them a database already has.
-const UPGRADES: [&str; 8] = [
+const UPGRADES: [&str; 9] = [
     // Jobs that came in as a Telegram message.
     "ALTER TABLE jobs ADD COLUMN message_id INTEGER;
      ALTER TABLE jobs ADD COLUMN delivered_at INTEGER;",
@@ -94,6 +94,13 @@ const UPGRADES: [&str; 8] = [
                 coalesce(watch_id, id), sum(cost_usd), sum(coalesce(turns, 0)), 0
          FROM jobs WHERE cost_usd IS NOT NULL GROUP BY 1, 2, 3;
      CREATE TABLE spending_news (key TEXT PRIMARY KEY);",
+    // When the owner judged a suggestion, and what they still have to hear.
+    "ALTER TABLE suggestions ADD COLUMN judged_at INTEGER;
+     CREATE TABLE notices (
+         key  TEXT    PRIMARY KEY,
+         text TEXT    NOT NULL,
+         sent INTEGER NOT NULL DEFAULT 0
+     );",
 ];
 
 /// How much of a chat the model gets to see again.
@@ -283,6 +290,13 @@ impl Queue {
         Ok(Self { conn })
     }
 
+    /// Starts several steps that count as one. It takes the lock for writing
+    /// at once: `SQLite` waits for that, but refuses without waiting when a
+    /// step that has read wants to write and someone else wrote in between.
+    pub fn writing(&self) -> Result<Transaction<'_>, String> {
+        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate).map_err(db)
+    }
+
     pub fn enqueue(&self, request: &str, kind: Kind) -> Result<i64, String> {
         self.conn
             .execute(
@@ -300,7 +314,7 @@ impl Queue {
         chat: Option<i64>,
         kind: Kind,
     ) -> Result<i64, String> {
-        let adding = self.conn.unchecked_transaction().map_err(db)?;
+        let adding = self.writing()?;
         let id = self.enqueue(request, kind)?;
         let chat = chat.unwrap_or(id);
         adding
@@ -451,6 +465,13 @@ impl Queue {
                     ))
                 },
             )
+            .map_err(db)
+    }
+
+    /// The date on the server's own clock.
+    pub fn today(&self) -> Result<String, String> {
+        self.conn
+            .query_row("SELECT date('now', 'localtime')", [], |row| row.get(0))
             .map_err(db)
     }
 

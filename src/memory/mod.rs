@@ -121,6 +121,15 @@ fn bare(line: &str) -> &str {
         .trim_start()
 }
 
+/// Whether a change is in the text already.
+pub fn has(text: &str, change: &str) -> bool {
+    change.lines().all(|line| {
+        let (sign, fact) = line.split_at_checked(2).unwrap_or((line, ""));
+        let there = text.lines().any(|line| bare(line) == bare(fact));
+        there == (sign == "+ ")
+    })
+}
+
 /// Applies a change to a file's text, or says why it cannot.
 pub fn apply(text: &str, change: &str) -> Result<String, String> {
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();

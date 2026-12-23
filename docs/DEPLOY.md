@@ -124,3 +124,43 @@ Applied changes are logged with their diff in `/var/lib/wren/changes/log.md`. Th
 ```bash
 sudo cp /var/lib/wren/changes/<suggestion>.before /srv/myapp/config.toml
 ```
+
+`wren memory history` shows what you approved and rejected, and when.
+
+If she crashes while writing an approved change, she finishes it when she starts again and tells you. If the file holds something unexpected by then, she leaves it alone and says where both versions are.
+
+## 8. Backups
+
+She makes one every day in `/var/lib/wren/backups`, checks that it can be read, and keeps the latest seven. If one fails, she tells you. A backup holds her database, memory, skills, applied changes and your two lists. It does not hold `wren.env`, because your keys are in there, so keep those somewhere safe yourself.
+
+The backups are on the same disk. To survive losing the server, copy them to another machine regularly. They hold your questions and her answers, so treat them as private. For example, run this on the other machine, as a user who may log in as root:
+
+```bash
+rsync -a root@your-server:/var/lib/wren/backups/ wren-backups/
+```
+
+To go back to one, stop her, list them, and pick a name:
+
+```bash
+sudo systemctl stop wren
+sudo -u wren WREN_DATA_DIR=/var/lib/wren wren restore
+```
+
+```bash
+sudo -u wren WREN_DATA_DIR=/var/lib/wren wren restore <name>
+sudo systemctl start wren
+```
+
+What was there before is kept in `backups/replaced-1`. Delete it when all is well.
+
+On a new server, follow this guide up to step 2, copy a backup into `/var/lib/wren/backups`, make it hers with `sudo chown -R wren:wren /var/lib/wren/backups`, and restore it before you start her.
+
+## 9. Know when she is down
+
+systemd starts her again after a crash. But she cannot tell you when the whole server is down, so let something outside watch her. A free service such as healthchecks.io works, and so does your own.
+
+1. Create a check there that expects a sign every 5 minutes, with 10 minutes of grace.
+2. Put its address in `Heartbeat address` on the Settings screen, and restart her.
+3. Try it: stop her for 20 minutes and see that the message arrives.
+
+She opens that address every 5 minutes while her database and Telegram work. The service sees your server's IP address and the times, nothing else.

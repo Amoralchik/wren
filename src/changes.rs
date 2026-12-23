@@ -70,7 +70,83 @@ pub fn details(old: Option<&str>, new: &str, why: &str) -> String {
     format!("{why}\n\n{}", full_diff(old.unwrap_or_default(), new))
 }
 
-/// Carries out an approved change.
+/// The new text of a file that is being written, next to the copy of the old
+/// one. It is there only while a change is carried out, so finding it later
+/// means that a crash cut the change off.
+fn applying(data_dir: &Path, id: i64) -> PathBuf {
+    data_dir.join("changes").join(format!("{id}.applying"))
+}
+
+fn before(data_dir: &Path, id: i64) -> PathBuf {
+    data_dir.join("changes").join(format!("{id}.before"))
+}
+
+/// How far a change got that was cut off.
+enum CutOff {
+    /// The file is as it was.
+    Untouched,
+    /// The file has the first part of the new text, or all of it.
+    Written { whole: bool, text: String },
+    /// Something else is in the file.
+    Unknown,
+}
+
+/// Looks for a change that was approved and then cut off.
+fn cut_off(data_dir: &Path, suggestion: &Suggestion, path: &str) -> Option<CutOff> {
+    let text = std::fs::read_to_string(applying(data_dir, suggestion.id)).ok()?;
+    let file = Path::new(path);
+    if file.symlink_metadata().is_err() && suggestion.base.is_none() {
+        return Some(CutOff::Untouched);
+    }
+    // It must still be the very file the owner approved.
+    let same = file
+        .canonicalize()
+        .is_ok_and(|real| shown_path(&real) == path);
+    let Some(now) = read(file).ok().filter(|_| same) else {
+        return Some(CutOff::Unknown);
+    };
+    let old = std::fs::read_to_string(before(data_dir, suggestion.id));
+    Some(
+        if suggestion.base.is_some() && old.is_ok_and(|old| old == now) {
+            CutOff::Untouched
+        } else if text.starts_with(&now) {
+            CutOff::Written {
+                whole: text == now,
+                text,
+            }
+        } else {
+            CutOff::Unknown
+        },
+    )
+}
+
+/// Whether a crash cut this change off.
+pub fn is_cut_off(data_dir: &Path, suggestion: &Suggestion) -> bool {
+    matches!(suggestion.target, Target::Server(_)) && applying(data_dir, suggestion.id).exists()
+}
+
+/// Call once the owner's word on a change is stored.
+pub fn settled(data_dir: &Path, id: i64) {
+    let _ = std::fs::remove_file(applying(data_dir, id));
+}
+
+/// Checks that a change can still be rejected: one that was approved and cut
+/// off may be in the file already.
+pub fn check_reject(data_dir: &Path, suggestion: &Suggestion) -> Result<(), String> {
+    let Target::Server(path) = &suggestion.target else {
+        return Ok(());
+    };
+    match cut_off(data_dir, suggestion, path) {
+        None | Some(CutOff::Untouched) => Ok(()),
+        Some(_) => Err(format!(
+            "it was approved before, and a crash cut it off while '{path}' was written. Approve \
+             it again to finish it; the file as it was is in {}",
+            before(data_dir, suggestion.id).display()
+        )),
+    }
+}
+
+/// Carries out an approved change, or finishes one that a crash cut off.
 pub fn apply(queue: &Queue, data_dir: &Path, suggestion: &Suggestion) -> Result<String, Refused> {
     let Target::Server(path) = &suggestion.target else {
         return Err(Refused::Stale("it is not a change to a file".to_owned()));
@@ -81,30 +157,49 @@ pub fn apply(queue: &Queue, data_dir: &Path, suggestion: &Suggestion) -> Result<
              access and approve it again, or make the change yourself and reject it"
         ))
     };
+    let kept = before(data_dir, suggestion.id);
+    let marker = applying(data_dir, suggestion.id);
+    match cut_off(data_dir, suggestion, path) {
+        None | Some(CutOff::Untouched) => {}
+        Some(CutOff::Written { whole, text }) => {
+            if !whole {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .and_then(|file| overwrite(file, &text))
+                    .map_err(|error| trouble("finish writing", &error))?;
+            }
+            return Ok(done(queue, data_dir, suggestion, path));
+        }
+        Some(CutOff::Unknown) => {
+            return Err(Refused::Stale(format!(
+                "a crash cut this change off, and '{path}' is neither as it was nor as it should \
+                 be. Please look at it. What it should be is in {}, and what it was, if it was \
+                 there, in {}",
+                marker.display(),
+                kept.display()
+            )));
+        }
+    }
+
     let old = suggestion.base.as_deref();
     let real = resolve(data_dir, path, old.is_none()).map_err(Refused::Stale)?;
     if shown_path(&real) != *path {
         return Err(Refused::Stale(format!("'{path}' leads somewhere else now")));
     }
-
-    let folder = data_dir.join("changes");
-    let kept = folder.join(format!("{}.before", suggestion.id));
-    let kept_text = if let Some(old) = old {
-        let before = read(&real).map_err(|error| trouble("read", &error))?;
-        let after = edit(&before, old, &suggestion.change).map_err(Refused::Stale)?;
-        replace(&kept, &before).map_err(|error| trouble("keep a copy of", &error))?;
+    if let Some(old) = old {
+        let text = read(&real).map_err(|error| trouble("read", &error))?;
+        let after = edit(&text, old, &suggestion.change).map_err(Refused::Stale)?;
         // Written in place, so its owner and permissions stay as they are.
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .write(true)
             .open(&real)
             .map_err(|error| trouble("write to", &error))?;
-        let written = file
-            .set_len(0)
-            .and_then(|()| file.write_all(after.as_bytes()))
-            .and_then(|()| file.sync_all());
-        if let Err(error) = written {
-            let restored = std::fs::write(&real, &before).is_ok();
-            let state = if restored {
+        replace(&kept, &text).map_err(|error| trouble("keep a copy of", &error))?;
+        replace(&marker, &after).map_err(|error| trouble("keep a copy of", &error))?;
+        if let Err(error) = overwrite(file, &after) {
+            let state = if std::fs::write(&real, &text).is_ok() {
+                settled(data_dir, suggestion.id);
                 "it is as it was"
             } else {
                 "IT IS DAMAGED NOW"
@@ -114,29 +209,53 @@ pub fn apply(queue: &Queue, data_dir: &Path, suggestion: &Suggestion) -> Result<
                 &format!("{error}; {state}, and a copy is in {}", kept.display()),
             ));
         }
-        format!(" The file as it was is in {}.", kept.display())
     } else {
         let mut text = suggestion.change.trim_end().to_owned();
         text.push('\n');
-        std::fs::File::create_new(&real)
-            .and_then(|mut file| file.write_all(text.as_bytes()))
-            .map_err(|error| trouble("create", &error))?;
+        replace(&marker, &text).map_err(|error| trouble("keep a copy of", &error))?;
+        let created = std::fs::File::create_new(&real).and_then(|file| {
+            overwrite(file, &text).inspect_err(|_| {
+                let _ = std::fs::remove_file(&real);
+            })
+        });
+        if let Err(error) = created {
+            settled(data_dir, suggestion.id);
+            return Err(trouble("create", &error));
+        }
+    }
+    Ok(done(queue, data_dir, suggestion, path))
+}
+
+fn overwrite(mut file: std::fs::File, text: &str) -> std::io::Result<()> {
+    file.set_len(0)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
+/// Logs a change that is in the file, and says so.
+fn done(queue: &Queue, data_dir: &Path, suggestion: &Suggestion, path: &str) -> String {
+    let log = data_dir.join("changes").join("log.md");
+    let title = format!("{path} (suggestion {})\n", suggestion.id);
+    // It may be there already when a crash came after it.
+    let known = std::fs::read_to_string(&log).is_ok_and(|text| text.contains(&title));
+    let logged = if known {
+        Ok(())
+    } else {
+        now(queue).and_then(|now| {
+            let entry = format!("## {now} {title}\n{}\n", suggestion.details());
+            append(&log, &entry).map_err(|error| error.to_string())
+        })
+    };
+    let kept = before(data_dir, suggestion.id);
+    let kept = if suggestion.base.is_some() {
+        format!(" The file as it was is in {}.", kept.display())
+    } else {
         String::new()
     };
-
-    let log = folder.join("log.md");
-    let logged = now(queue).and_then(|now| {
-        let entry = format!(
-            "## {now} {path} (suggestion {})\n\n{}\n",
-            suggestion.id,
-            suggestion.details()
-        );
-        append(&log, &entry).map_err(|error| error.to_string())
-    });
-    Ok(match logged {
-        Ok(()) => format!("Applied, and logged in {}.{kept_text}", log.display()),
-        Err(error) => format!("Applied, but could not log it: {error}.{kept_text}"),
-    })
+    match logged {
+        Ok(()) => format!("Applied, and logged in {}.{kept}", log.display()),
+        Err(error) => format!("Applied, but could not log it: {error}.{kept}"),
+    }
 }
 
 fn now(queue: &Queue) -> Result<String, String> {
@@ -250,7 +369,8 @@ mod tests {
     use super::{check, edit};
     use crate::jobs::queue::Queue;
     use crate::jobs::queue::tests::memory_queue;
-    use crate::suggestions::{judge, suggest_change, waiting};
+    use crate::notices;
+    use crate::suggestions::{finish_cut_off, judge, suggest_change, waiting};
 
     /// A data folder, and a folder that stands for the rest of the server.
     fn folders(name: &str) -> (PathBuf, PathBuf) {
@@ -324,6 +444,76 @@ mod tests {
         let id = suggested(&queue, &data, &new, None, "daily");
         judge(&queue, &data, id, true).expect("creates");
         assert_eq!(std::fs::read_to_string(&new).expect("read"), "daily\n");
+        std::fs::remove_dir_all(data.parent().expect("root")).expect("clean up");
+    }
+
+    /// Puts everything where a crash in the middle of a change leaves it.
+    fn crash(data: &Path, id: i64, file: &Path, old: &str, new: &str, left: &str) {
+        let folder = data.join("changes");
+        std::fs::create_dir_all(&folder).expect("create");
+        if !old.is_empty() {
+            std::fs::write(folder.join(format!("{id}.before")), old).expect("write");
+        }
+        std::fs::write(folder.join(format!("{id}.applying")), new).expect("write");
+        std::fs::write(file, left).expect("write");
+    }
+
+    #[test]
+    fn a_change_cut_off_by_a_crash_is_finished_once() {
+        let (queue, (data, server)) = (memory_queue(), folders("crash"));
+        let (old, new) = ("a\nb\nc\n", "a\nx\nc\n");
+        for (name, left) in [("0", ""), ("1", "a\nx"), ("2", new), ("3", old)] {
+            let file = server.join(name);
+            std::fs::write(&file, old).expect("write");
+            let id = suggested(&queue, &data, &file, Some("b"), "x");
+            crash(&data, id, &file, old, new, left);
+            let rejected = judge(&queue, &data, id, false);
+            if left == old {
+                // Nothing had happened yet, so the owner may still say no.
+                assert!(rejected.expect("rejects").starts_with("Not saved"));
+                assert_eq!(std::fs::read_to_string(&file).expect("read"), old);
+                continue;
+            }
+            assert!(rejected.expect_err("too late").contains("Approve it again"));
+            finish_cut_off(&queue, &data);
+            finish_cut_off(&queue, &data);
+            assert_eq!(std::fs::read_to_string(&file).expect("read"), new);
+            let kept = data.join("changes").join(format!("{id}.before"));
+            assert_eq!(std::fs::read_to_string(kept).expect("a copy"), old);
+        }
+        let file = server.join("new");
+        let id = suggested(&queue, &data, &file, None, "one\ntwo");
+        crash(&data, id, &file, "", "one\ntwo\n", "on");
+        finish_cut_off(&queue, &data);
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "one\ntwo\n");
+
+        assert!(waiting(&queue).expect("list").is_empty());
+        let log = std::fs::read_to_string(data.join("changes").join("log.md")).expect("the log");
+        assert_eq!(log.matches("(suggestion").count(), 4, "{log}");
+        assert_eq!(notices::unsent(&queue).expect("list").len(), 4);
+        let left = std::fs::read_dir(data.join("changes")).expect("list");
+        let left = left.flatten().map(|entry| entry.path());
+        assert_eq!(
+            left.filter(|p| p.extension().is_some_and(|e| e == "applying"))
+                .count(),
+            0
+        );
+        std::fs::remove_dir_all(data.parent().expect("root")).expect("clean up");
+    }
+
+    #[test]
+    fn a_file_someone_else_changed_after_a_crash_is_left_alone() {
+        let (queue, (data, server)) = (memory_queue(), folders("crash-edited"));
+        let file = server.join("app.conf");
+        std::fs::write(&file, "a\nb\n").expect("write");
+        let id = suggested(&queue, &data, &file, Some("b"), "x");
+        crash(&data, id, &file, "a\nb\n", "a\nx\n", "repaired by hand\n");
+        finish_cut_off(&queue, &data);
+        let left = std::fs::read_to_string(&file).expect("read");
+        assert_eq!(left, "repaired by hand\n");
+        let told = notices::unsent(&queue).expect("list").remove(0).1;
+        assert!(told.contains("Please look at it"), "{told}");
+        assert!(data.join("changes").join(format!("{id}.applying")).exists());
         std::fs::remove_dir_all(data.parent().expect("root")).expect("clean up");
     }
 

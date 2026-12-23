@@ -24,7 +24,11 @@ use crate::suggestions;
 const DEFAULT_API_BASE: &str = "https://openrouter.ai/api/v1";
 /// The variables that hold Wren's own secrets. Commands never inherit them,
 /// and their values are blanked out of tool results.
-const SECRET_ENV: [&str; 2] = ["WREN_API_KEY", "WREN_TELEGRAM_TOKEN"];
+const SECRET_ENV: [&str; 3] = [
+    "WREN_API_KEY",
+    "WREN_TELEGRAM_TOKEN",
+    crate::heartbeat::SETTING,
+];
 const LOGGED_RESULT_CHARS: usize = 2_000;
 /// How much of each part of a job is looked back on.
 const REFLECTED_CHARS: usize = 16_000;

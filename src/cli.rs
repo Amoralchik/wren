@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::jobs::queue::{DONE, FAILED, Job, Kind, Queue};
 use crate::jobs::worker;
-use crate::{daemon, memory, review, skills, spending, suggestions, ui, watches};
+use crate::{backup, daemon, memory, review, skills, spending, suggestions, ui, watches};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const POLL_WAIT: Duration = Duration::from_millis(500);
@@ -16,7 +16,8 @@ const LISTED_JOBS: u32 = 20;
 
 const JOB_USAGE: &str = "use 'job list', 'job show <id>' or 'job retry <id>'";
 
-const MEMORY_USAGE: &str = "use 'memory show', 'memory approve <id>' or 'memory reject <id>'";
+const MEMORY_USAGE: &str =
+    "use 'memory show', 'memory approve <id>', 'memory reject <id>' or 'memory history'";
 
 const SKILL_USAGE: &str = "use 'skill list', 'skill show <name>' or 'skill remove <name>'";
 
@@ -37,6 +38,7 @@ Commands:
   memory show         Show what she remembers, and what she suggests to remember
   memory approve <id>, memory reject <id>
                       Judge a suggestion: for memory, a skill or a file on the server
+  memory history      Show what you approved and rejected, and when
   skill list          Show the tasks she has saved steps for
   skill show <name>, skill remove <name>
                       Show or remove one
@@ -44,6 +46,8 @@ Commands:
   job show <id>       Show one job in full
   job retry <id>      Let a failed job go on where it stopped
   spending            Show what the model calls cost, and the limits
+  backup              Make a backup now. She also makes one every day
+  restore [name]      List the backups, or go back to one. Stop her first
   daemon              Run the worker that does the jobs, and the Telegram bot
 
 Options:
@@ -63,6 +67,7 @@ Settings (environment variables, or lines in <data>/wren.env, which `wren ui` wr
   WREN_DAILY_LIMIT_USD, WREN_MONTHLY_LIMIT_USD
                      Dollars allowed for all jobs together [default: 5.00, 30.00]
   WREN_REVIEW        When to review the server, as cron, or 'off' [default: 0 9 * * 1]
+  WREN_HEARTBEAT_URL Address to open every 5 minutes while all is well [default: none]
   WREN_TELEGRAM_TOKEN     Bot token from @BotFather (daemon; leave both out for no bot)
   WREN_TELEGRAM_OWNER_ID  Your numeric Telegram user ID, the only one she answers";
 
@@ -77,6 +82,7 @@ enum Command {
     SkillShow(String),
     SkillRemove(String),
     MemoryShow,
+    MemoryHistory,
     MemoryJudge(i64, bool),
     WatchAdd(String),
     WatchList,
@@ -85,6 +91,8 @@ enum Command {
     JobShow(i64),
     JobRetry(i64),
     Spending,
+    Backup,
+    Restore(Option<String>),
     Daemon,
     Version,
     Help,
@@ -114,6 +122,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Command {
         Some("watch") => parse_watch(args),
         Some("memory") => match (args.next().as_deref(), args.next().map(|id| id.parse())) {
             (Some("show"), None) => Command::MemoryShow,
+            (Some("history"), None) => Command::MemoryHistory,
             (Some("approve"), Some(Ok(id))) => Command::MemoryJudge(id, true),
             (Some("reject"), Some(Ok(id))) => Command::MemoryJudge(id, false),
             _ => Command::Invalid(MEMORY_USAGE.to_owned()),
@@ -134,6 +143,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Command {
             _ => Command::Invalid(JOB_USAGE.to_owned()),
         },
         Some("spending") => Command::Spending,
+        Some("backup") => Command::Backup,
+        Some("restore") => Command::Restore(args.next()),
         Some("daemon") => Command::Daemon,
         Some("--version" | "-V") => Command::Version,
         Some("--help" | "-h") | None => Command::Help,
@@ -166,6 +177,7 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
         Command::SkillShow(name) => skill_show(&name),
         Command::SkillRemove(name) => skill_remove(&name),
         Command::MemoryShow => memory_show(),
+        Command::MemoryHistory => memory_history(),
         Command::MemoryJudge(id, approve) => memory_judge(id, approve),
         Command::WatchAdd(text) => watch_add(&text),
         Command::WatchList => watch_list(),
@@ -174,6 +186,8 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
         Command::JobShow(id) => job_show(id),
         Command::JobRetry(id) => job_retry(id),
         Command::Spending => show_spending(),
+        Command::Backup => make_backup(),
+        Command::Restore(name) => restore(name.as_deref()),
         Command::Daemon => daemon::run(&crate::data_dir()).map(|never| match never {}),
         Command::Version => {
             println!("wren {VERSION}");
@@ -301,6 +315,35 @@ fn job_retry(id: i64) -> Result<ExitCode, String> {
         return Err(format!("there is no failed job {id}"));
     }
     println!("job {id} queued again");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn memory_history() -> Result<ExitCode, String> {
+    println!("{}", suggestions::history(&open_queue()?)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn make_backup() -> Result<ExitCode, String> {
+    let name = backup::make(&open_queue()?, &crate::data_dir())?;
+    println!("backup {name} made");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn restore(name: Option<&str>) -> Result<ExitCode, String> {
+    let data_dir = crate::data_dir();
+    if let Some(name) = name {
+        println!("{}", backup::restore(&data_dir, name)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let names = backup::list(&data_dir);
+    if names.is_empty() {
+        println!("no backups yet");
+    } else {
+        println!(
+            "{}\n\nGo back to one with 'wren restore <name>'.",
+            names.join("\n")
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 

@@ -45,7 +45,7 @@ const fn field(
     }
 }
 
-pub const FIELDS: [Field; 14] = [
+pub const FIELDS: [Field; 15] = [
     field(
         "WREN_API_KEY",
         "API key",
@@ -143,6 +143,13 @@ pub const FIELDS: [Field; 14] = [
         Kind::Schedule,
         crate::review::DEFAULT_SCHEDULE,
         "When she looks for things to improve: cron (0 9 * * 1 is Monday 09:00), or off.",
+    ),
+    field(
+        crate::heartbeat::SETTING,
+        "Heartbeat address",
+        Kind::Secret,
+        "optional",
+        "From a monitor such as healthchecks.io, which tells you when she goes silent.",
     ),
 ];
 
