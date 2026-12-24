@@ -84,6 +84,9 @@ wren/
     skills/         # index, propose
     watches/        # scheduler
     suggestions.rs  # what waits for the owner's word
+    backup.rs       # daily backups, and going back to one
+    heartbeat.rs    # sign of life for an outside monitor
+    notices.rs      # what the owner should hear once
     spending.rs     # what model calls cost, and the limits
     changes.rs      # approved edits to files on the server
     review.rs       # weekly environment review
@@ -94,6 +97,7 @@ wren/
     skills/         # <name>/SKILL.md
     safe-commands.txt, safe-folders.txt  # only the owner edits these
     jobs/           # <id>/notes.md, report.md, log, progress.json
+    backups/        # one a day, seven kept
     changes/        # log.md, and each file as it was before a change
   AGENTS.md
   docs/PLAN.md
@@ -120,7 +124,7 @@ Rules:
 
 ## Build phases
 
-Twelve small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
+Thirteen small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
 
 | # | Phase | What gets built | Done when |
 | --- | --- | --- | --- |
@@ -136,6 +140,7 @@ Twelve small phases, one pull request each, and Wren is usable from phase 1. Do 
 | 9 | Hardening (added on 2026-12-23) | Options on the safe list, a list of readable folders, secrets blanked out of tool results, a warning about orders in what she reads | A command or a file read that would show a fake password does not |
 | 10 | Deploy rehearsal (added on 2026-12-23) | The deploy guide followed in a Debian container with systemd, and its mistakes fixed | Every step of the guide works as written, and she survives a crash and a restart there |
 | 11 | Spending limits (added on 2026-12-23) | Every model call counted, a daily and a monthly limit, `wren spending` and `/spending` | With the day used up no model call is made, and raising the limit lets her go on |
+| 12 | Reliability (added on 2026-12-23) | Daily backups and `wren restore`, a heartbeat for an outside monitor, approved changes finished after a crash, `wren memory history` | She knows a fact again after her database is damaged and restored, a half-written file is completed at the next start, and the heartbeat stops while the chat is down |
 
 Phases 0 to 3 are the core. If you stop there you already have a working remote agent. Phases 6 to 8 are what make her yours.
 

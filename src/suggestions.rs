@@ -8,14 +8,15 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Row, params};
 
 use crate::jobs::queue::{Queue, db};
 use crate::jobs::worker::replace;
 use crate::memory::{self, File};
-use crate::{changes, skills};
+use crate::{changes, notices, skills};
 
 const REMEMBERED_ANSWERS: u32 = 20;
+const LISTED_ANSWERS: u32 = 20;
 const SKILL_PREFIX: &str = "skills/";
 const SERVER_PREFIX: &str = "file:";
 /// More than this would pile up when the owner does not answer.
@@ -271,8 +272,7 @@ pub fn mark_sent(queue: &Queue, id: i64) -> Result<(), String> {
 pub fn judge(queue: &Queue, data_dir: &Path, id: i64, approve: bool) -> Result<String, String> {
     // Held while the file changes, so the chat, the UI and the command line
     // cannot work on it at the same time.
-    let judging = rusqlite::Transaction::new_unchecked(&queue.conn, TransactionBehavior::Immediate)
-        .map_err(db)?;
+    let judging = queue.writing()?;
     let found = judging
         .query_row(
             "SELECT id, file, change, base, why, status FROM suggestions WHERE id = ?1",
@@ -299,6 +299,7 @@ pub fn judge(queue: &Queue, data_dir: &Path, id: i64, approve: bool) -> Result<S
             Err(Refused::Trouble(why)) => return Err(why),
         }
     } else {
+        changes::check_reject(data_dir, &suggestion)?;
         (
             "rejected",
             "Not saved. I will not suggest it again.".to_owned(),
@@ -306,12 +307,68 @@ pub fn judge(queue: &Queue, data_dir: &Path, id: i64, approve: bool) -> Result<S
     };
     judging
         .execute(
-            "UPDATE suggestions SET status = ?2 WHERE id = ?1",
+            "UPDATE suggestions SET status = ?2, judged_at = unixepoch() WHERE id = ?1",
             params![id, status],
         )
         .map_err(db)?;
     judging.commit().map_err(db)?;
+    // The text of a dropped change stays for the owner to compare.
+    if status != "dropped" {
+        changes::settled(data_dir, id);
+    }
     Ok(said)
+}
+
+/// Finishes the changes to files that a crash cut off. The owner has approved
+/// them already. Call once at startup.
+pub fn finish_cut_off(queue: &Queue, data_dir: &Path) {
+    let finished = waiting(queue).and_then(|all| {
+        for suggestion in all {
+            if !changes::is_cut_off(data_dir, &suggestion) {
+                continue;
+            }
+            let said = judge(queue, data_dir, suggestion.id, true).unwrap_or_else(|error| error);
+            let text = format!(
+                "I was cut off while carrying out suggestion {}, a change you approved. \
+                 I tried again now: {said}",
+                suggestion.id
+            );
+            eprintln!("{text}");
+            notices::tell_once(queue, &format!("change {}", suggestion.id), &text)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = finished {
+        eprintln!("wren: could not look for changes that were cut off: {error}");
+    }
+}
+
+/// The owner's latest answers, newest first, with the time of each.
+pub fn history(queue: &Queue) -> Result<String, String> {
+    let mut statement = queue
+        .conn
+        .prepare(
+            "SELECT id, status, file,
+                    coalesce(datetime(judged_at, 'unixepoch', 'localtime'), 'time not recorded')
+             FROM suggestions WHERE status <> 'waiting'
+             ORDER BY coalesce(judged_at, 0) DESC, id DESC LIMIT ?1",
+        )
+        .map_err(db)?;
+    let lines = statement
+        .query_map(params![LISTED_ANSWERS], |row| {
+            let (id, status, label): (i64, String, String) =
+                (row.get(0)?, row.get(1)?, row.get(2)?);
+            let at: String = row.get(3)?;
+            let label = label.strip_prefix(SERVER_PREFIX).unwrap_or(&label);
+            Ok(format!("{at}  {status:<8}  suggestion {id}: {label}"))
+        })
+        .map_err(db)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db)?;
+    if lines.is_empty() {
+        return Ok("You have not judged any suggestion yet.".to_owned());
+    }
+    Ok(lines.join("\n"))
 }
 
 pub enum Refused {
@@ -323,10 +380,19 @@ pub enum Refused {
 
 fn save(data_dir: &Path, suggestion: &Suggestion) -> Result<String, Refused> {
     let (path, text) = match &suggestion.target {
+        // Already there when a crash came right after saving it.
+        Target::Memory(file) if memory::has(&file.load(data_dir), &suggestion.change) => {
+            (file.path(data_dir), file.load(data_dir))
+        }
         Target::Memory(file) => (
             file.path(data_dir),
             memory::apply(&file.load(data_dir), &suggestion.change).map_err(Refused::Stale)?,
         ),
+        Target::Skill(name)
+            if skills::load(data_dir, name).as_ref() == Some(&suggestion.change) =>
+        {
+            (skills::path(data_dir, name), suggestion.change.clone())
+        }
         Target::Skill(name) => {
             if skills::load(data_dir, name) != suggestion.base {
                 return Err(Refused::Stale("the skill was changed since".to_owned()));
@@ -351,9 +417,7 @@ fn save(data_dir: &Path, suggestion: &Suggestion) -> Result<String, Refused> {
 
 /// Removes a skill, for the owner. Returns whether there was one.
 pub fn remove_skill(queue: &Queue, data_dir: &Path, name: &str) -> Result<bool, String> {
-    let removing =
-        rusqlite::Transaction::new_unchecked(&queue.conn, TransactionBehavior::Immediate)
-            .map_err(db)?;
+    let removing = queue.writing()?;
     if skills::load(data_dir, name).is_none() {
         return Ok(false);
     }
@@ -447,7 +511,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use super::{Target, judge, not_accepted, remove_skill, suggest, waiting};
+    use super::{Target, history, judge, not_accepted, remove_skill, suggest, waiting};
     use crate::jobs::queue::Queue;
     use crate::jobs::queue::tests::memory_queue;
     use crate::memory::{File, for_prompt};
@@ -500,6 +564,25 @@ mod tests {
         assert_eq!(not_accepted(&queue).expect("list").len(), 1);
         assert!(judge(&queue, &dir, 99, true).is_err());
 
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn a_fact_saved_right_before_a_crash_is_not_refused() {
+        let (queue, dir) = (memory_queue(), temp_dir("crash"));
+        let id = suggested(&queue, &dir, "+ Lives in Springfield");
+        std::fs::create_dir_all(dir.join("memory")).expect("create");
+        std::fs::write(File::User.path(&dir), "- Lives in Springfield\n").expect("write");
+        assert_eq!(
+            history(&queue).expect("history"),
+            "You have not judged any suggestion yet."
+        );
+        let said = judge(&queue, &dir, id, true).expect("judges");
+        assert!(said.starts_with("Saved"), "{said}");
+        assert_eq!(File::User.load(&dir), "- Lives in Springfield\n");
+        let line = history(&queue).expect("history");
+        assert!(line.contains("approved  suggestion 1: user.md"), "{line}");
+        assert!(!line.contains("not recorded"), "{line}");
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 

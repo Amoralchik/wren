@@ -6,8 +6,9 @@
 
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,6 +16,7 @@ use serde_json::{Value, json};
 use crate::agent::truncate;
 use crate::jobs::queue::{FAILED, Job, Kind, Queue, RUNNING, after_command};
 use crate::memory;
+use crate::notices;
 use crate::settings;
 use crate::skills;
 use crate::spending::{self, Limits};
@@ -28,6 +30,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(POLL_SECONDS + 15);
 const DELIVER_WAIT: Duration = Duration::from_secs(1);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(60);
+/// Without contact for this long, the chat counts as down. A quiet poll takes
+/// almost a minute, and a short outage is no news.
+const CONTACT: Duration = Duration::from_mins(5);
 /// Telegram's limit for one message, in UTF-16 units.
 const MAX_MESSAGE_UNITS: usize = 4096;
 /// Leaves room for characters that count double.
@@ -55,6 +60,9 @@ pub struct Telegram {
     token: String,
     owner_id: i64,
     data_dir: PathBuf,
+    /// When receiving and delivering last worked.
+    received: Mutex<Option<Instant>>,
+    delivered: Mutex<Option<Instant>>,
 }
 
 /// Why a call to Telegram did not work.
@@ -186,13 +194,19 @@ impl Telegram {
             token: token?,
             owner_id,
             data_dir: data_dir.to_owned(),
+            received: Mutex::new(None),
+            delivered: Mutex::new(None),
         }))
     }
 
     /// Queues the owner's messages as they come in. Never returns.
     pub fn receive(&self, queue: &Queue) -> Infallible {
         let mut offset = 0;
-        keep_going("receive", Duration::ZERO, || self.poll(queue, &mut offset))
+        keep_going("receive", Duration::ZERO, || {
+            self.poll(queue, &mut offset)?;
+            worked(&self.received);
+            Ok(())
+        })
     }
 
     /// Sends finished jobs back as they come up. Never returns.
@@ -200,7 +214,18 @@ impl Telegram {
         keep_going("deliver", DELIVER_WAIT, || {
             self.deliver_finished(queue)?;
             self.deliver_suggestions(queue)?;
-            self.deliver_spending_news(queue)
+            self.deliver_spending_news(queue)?;
+            self.deliver_notices(queue)?;
+            worked(&self.delivered);
+            Ok(())
+        })
+    }
+
+    /// Whether messages have been coming in and going out lately.
+    pub fn is_connected(&self) -> bool {
+        [&self.received, &self.delivered].into_iter().all(|last| {
+            let last = *last.lock().unwrap_or_else(PoisonError::into_inner);
+            last.is_some_and(|last| last.elapsed() < CONTACT)
         })
     }
 
@@ -305,6 +330,20 @@ impl Telegram {
             Err(CallError::Failed(error)) => return Err(error),
         }
         spending::mark_sent(queue, &key)
+    }
+
+    fn deliver_notices(&self, queue: &Queue) -> Result<(), String> {
+        for (key, text) in notices::unsent(queue)? {
+            match self.send_text(None, &truncate(&text, MAX_LONG_CHARS)) {
+                Ok(()) => {}
+                Err(CallError::Rejected(error)) => {
+                    eprintln!("notice {key}: Telegram refused it: {error}");
+                }
+                Err(CallError::Failed(error)) => return Err(error),
+            }
+            notices::mark_sent(queue, &key)?;
+        }
+        Ok(())
     }
 
     /// Sends each suggestion with two buttons to judge it.
@@ -485,6 +524,10 @@ impl Telegram {
             CallError::Failed(error)
         })
     }
+}
+
+fn worked(last: &Mutex<Option<Instant>>) {
+    *last.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
 }
 
 /// Runs `step` forever, pausing longer after each failure in a row.

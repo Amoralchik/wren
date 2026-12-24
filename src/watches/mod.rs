@@ -99,7 +99,7 @@ pub fn add(queue: &Queue, text: &str) -> Result<String, String> {
             "Say what to watch after '{when}', such as '{when} is the disk over 80% full?'"
         ));
     }
-    let adding = queue.conn.unchecked_transaction().map_err(db)?;
+    let adding = queue.writing()?;
     adding
         .execute(
             "INSERT INTO watches (request, schedule, checked_minute) VALUES (?1, ?2, ?3)",
@@ -118,7 +118,7 @@ pub fn add(queue: &Queue, text: &str) -> Result<String, String> {
 
 /// Removes a watch and its waiting checks. Returns whether there was one.
 pub fn remove(queue: &Queue, id: i64) -> Result<bool, String> {
-    let removing = queue.conn.unchecked_transaction().map_err(db)?;
+    let removing = queue.writing()?;
     removing
         .execute(
             "DELETE FROM jobs WHERE watch_id = ?1 AND status = 'queued'",
@@ -196,7 +196,7 @@ fn tick(queue: &Queue, now: i64) -> Result<(), String> {
             continue;
         }
         // One step, so a crash can neither skip this check nor repeat it.
-        let checking = queue.conn.unchecked_transaction().map_err(db)?;
+        let checking = queue.writing()?;
         checking
             .execute(
                 "UPDATE watches SET checked_minute = ?2 WHERE id = ?1",
@@ -251,7 +251,7 @@ pub fn settle(
     watch_id: i64,
     result: &Result<Outcome, String>,
 ) -> Result<(), String> {
-    let settling = queue.conn.unchecked_transaction().map_err(db)?;
+    let settling = queue.writing()?;
     // Removed while the check was running: finish without a word.
     let watch = get(queue, watch_id)?;
     let first = watch.as_ref().is_some_and(|watch| watch.state.is_none());
@@ -382,7 +382,8 @@ fn forget_old_checks(queue: &Queue) -> Result<Vec<i64>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        KEPT_CHECKS, add, forget_old_checks, list, local_minute, read_verdict, remove, tick,
+        KEPT_CHECKS, add, enqueue_check, forget_old_checks, list, local_minute, read_verdict,
+        remove, tick,
     };
     use crate::jobs::queue::tests::{memory_queue, outcome};
     use crate::jobs::queue::{Kind, Queue};
@@ -488,6 +489,45 @@ mod tests {
         assert_eq!(queue.checks(1).expect("checks"), kept + 1);
         // Only the one that said something shows up among the jobs.
         assert_eq!(queue.list(100).expect("list").len(), 1);
+    }
+
+    /// Every thread of hers has its own connection, and they write all the time.
+    #[test]
+    fn results_are_stored_while_others_write() {
+        let dir = std::env::temp_dir().join(format!("wren-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || Queue::open(&crate::database_path(&dir)).expect("open");
+        let queue = open();
+        add(&queue, "every 30m is it up?").expect("adds");
+        let watch = list(&queue).expect("list").remove(0);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let order = std::sync::atomic::Ordering::Relaxed;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let other = open();
+                while !stop.load(order) {
+                    crate::notices::mark_sent(&other, "none").expect("writes");
+                    crate::notices::tell_once(&other, "none", "x").expect("writes");
+                    other.mark_delivered(1).expect("writes");
+                }
+            });
+            let results: Vec<_> = (0..300)
+                .map(|_| {
+                    enqueue_check(&queue, watch.id, "is it up?")?;
+                    run_one(&queue, Kind::Watch, &|_| Ok(outcome("SAME")))
+                })
+                .collect();
+            stop.store(true, order);
+            let failed: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+            assert!(
+                failed.is_empty(),
+                "{} failed: {:?}",
+                failed.len(),
+                failed[0]
+            );
+        });
+        drop(queue);
+        std::fs::remove_dir_all(&dir).expect("clean up");
     }
 
     #[test]

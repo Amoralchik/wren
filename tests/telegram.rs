@@ -21,6 +21,7 @@ struct World {
     /// The method and body of each message Telegram accepted.
     sent: Vec<(String, String)>,
     refused_sends: usize,
+    refused_polls: usize,
     model_calls: usize,
     telegram_down: bool,
     model_hangs: bool,
@@ -30,6 +31,8 @@ struct World {
     /// What a check of a watch finds, and how often one ran.
     site: &'static str,
     checks: usize,
+    /// Signs of life that reached the monitor.
+    pings: usize,
     /// What the provider says a plain question cost.
     cost: Option<f64>,
     /// The file a review wants to change.
@@ -127,6 +130,10 @@ fn serve(mut stream: &TcpStream, world: &Mutex<World>) {
     let (status, answer) = match path.strip_prefix("/bottest-token/") {
         Some(method) => telegram(method, body, world),
         None if path == "/chat/completions" => ("200 OK", model(&body, world)),
+        None if path == "/ping/secret" => {
+            world.lock().expect("lock").pings += 1;
+            ("200 OK", json!({}))
+        }
         None => ("404 Not Found", json!({"ok": false})),
     };
     let answer = answer.to_string();
@@ -141,6 +148,13 @@ fn serve(mut stream: &TcpStream, world: &Mutex<World>) {
 fn telegram(method: &str, body: String, world: &Mutex<World>) -> (&'static str, Value) {
     if method == "getUpdates" {
         thread::sleep(Duration::from_millis(50));
+        {
+            let mut world = world.lock().expect("lock");
+            if world.telegram_down {
+                world.refused_polls += 1;
+                return ("502 Bad Gateway", json!({"ok": false}));
+            }
+        }
         let request: Value = serde_json::from_str(&body).expect("json");
         let offset = request["offset"].as_i64().expect("an offset");
         let updates: Vec<Value> = world
@@ -729,6 +743,111 @@ fn a_used_up_day_pauses_her_until_the_limit_is_raised() {
     fake.message(5, OWNER, "how full is the disk today?");
     fake.wait_for("the second answer", |world| world.model_calls == 2);
 
+    drop(daemon);
+    std::fs::remove_dir_all(&data_dir).expect("clean up");
+}
+
+fn wren(data_dir: &PathBuf, arguments: &[&str]) -> (bool, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_wren"))
+        .args(arguments)
+        .env("WREN_DATA_DIR", data_dir)
+        .output()
+        .expect("runs");
+    let text = [output.stdout, output.stderr].concat();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&text).into_owned(),
+    )
+}
+
+#[test]
+fn a_backup_brings_back_what_she_knew() {
+    let data_dir = temp_data_dir("backup");
+    let fake = Fake::start();
+    let said = |text: &'static str| {
+        move |world: &World| world.sent.iter().any(|(_, body)| body.contains(text))
+    };
+    let daemon = fake.daemon(&data_dir);
+    fake.message(1, OWNER, "please remember where I live");
+    fake.wait_for("the suggestion", said("Lives in Springfield"));
+    assert!(wren(&data_dir, &["memory", "approve", "1"]).0);
+    let (made, backup) = wren(&data_dir, &["backup"]);
+    assert!(made, "{backup}");
+    let name = backup.split(' ').nth(1).expect("a name").to_owned();
+    let (restored, why) = wren(&data_dir, &["restore", &name]);
+    assert!(!restored && why.contains("Stop her first"), "{why}");
+    drop(daemon);
+
+    std::fs::remove_dir_all(data_dir.join("memory")).expect("lose it");
+    std::fs::write(data_dir.join("wren.db"), "damaged").expect("damage it");
+    let (_, names) = wren(&data_dir, &["restore"]);
+    assert!(names.contains(&name), "{names}");
+    let (restored, how) = wren(&data_dir, &["restore", &name]);
+    assert!(restored, "{how}");
+
+    let daemon = fake.daemon(&data_dir);
+    fake.message(2, OWNER, "where do I live?");
+    fake.wait_for("what she knew", said("known: true"));
+    drop(daemon);
+    std::fs::remove_dir_all(&data_dir).expect("clean up");
+}
+
+#[test]
+fn a_change_cut_off_by_a_crash_is_finished_at_the_next_start() {
+    let data_dir = temp_data_dir("cut-off");
+    let server = temp_data_dir("cut-off-server");
+    std::fs::create_dir_all(&server).expect("create");
+    let config = server.join("app.conf");
+    std::fs::write(&config, "weekly\nrotate 52\n").expect("write");
+    let fake = Fake::start();
+    fake.change(|world| world.config = config.to_str().expect("a plain path").to_owned());
+    let said = |text: &'static str| {
+        move |world: &World| world.sent.iter().any(|(_, body)| body.contains(text))
+    };
+    fake.message(1, OWNER, "how full is the disk?");
+    let daemon = fake.daemon(&data_dir);
+    fake.wait_for("the answer", |world| answers(world) == 1);
+    let journal = data_dir.join("memory").join("journal");
+    fake.wait_for("the journal", |_| journal.exists());
+    fake.message(2, OWNER, "/review");
+    fake.wait_for("the suggestion", said("Shall I change the file"));
+    drop(daemon);
+
+    // As a crash in the middle of writing the approved change leaves it.
+    let changes = data_dir.join("changes");
+    std::fs::create_dir_all(&changes).expect("create");
+    std::fs::write(changes.join("1.before"), "weekly\nrotate 52\n").expect("write");
+    std::fs::write(changes.join("1.applying"), "weekly\nrotate 4\n").expect("write");
+    std::fs::write(&config, "week").expect("write");
+
+    let daemon = fake.daemon(&data_dir);
+    fake.wait_for("the news", said("I was cut off while carrying out"));
+    let text = std::fs::read_to_string(&config).expect("read");
+    assert_eq!(text, "weekly\nrotate 4\n");
+    let (_, history) = wren(&data_dir, &["memory", "history"]);
+    assert!(history.contains("approved  suggestion 1"), "{history}");
+    drop(daemon);
+    std::fs::remove_dir_all(&data_dir).expect("clean up");
+    std::fs::remove_dir_all(&server).expect("clean up");
+}
+
+#[test]
+fn the_monitor_hears_from_her_only_while_the_chat_works() {
+    let data_dir = temp_data_dir("heartbeat");
+    std::fs::create_dir_all(&data_dir).expect("create");
+    let fake = Fake::start();
+    let line = format!("WREN_HEARTBEAT_URL={}/ping/secret", fake.address);
+    std::fs::write(data_dir.join("wren.env"), line).expect("write");
+    fake.change(|world| world.telegram_down = true);
+    let daemon = fake.daemon(&data_dir);
+    fake.wait_for("some refused polls", |world| world.refused_polls > 1);
+    fake.change(|world| {
+        assert_eq!(world.pings, 0, "all is not well");
+        world.telegram_down = false;
+    });
+    fake.wait_for("a sign of life", |world| world.pings > 0);
+    thread::sleep(Duration::from_secs(3));
+    fake.change(|world| assert_eq!(world.pings, 1, "every few minutes is enough"));
     drop(daemon);
     std::fs::remove_dir_all(&data_dir).expect("clean up");
 }

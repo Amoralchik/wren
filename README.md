@@ -11,6 +11,8 @@ A tiny personal agent that lives on one server and works for one person. You mes
 
 She remembers facts about you and the server, and saves the steps of tasks that come back. Nothing is remembered or changed until you approve it.
 
+She backs herself up every day, and a monitor of your choice can tell you when she goes silent.
+
 One Rust binary, one SQLite file, no agent framework, no open ports. She works with any OpenAI-compatible API that supports tool calls, OpenRouter by default.
 
 > **Status: early.** Developed and used on Windows so far. The systemd setup has been rehearsed in a Debian 12 container, but not on a real server yet.

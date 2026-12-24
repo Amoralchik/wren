@@ -40,7 +40,7 @@ pub fn tick(queue: &Queue, data_dir: &Path, schedule: &Schedule, now: i64) -> Re
         return Ok(());
     }
     // One step, so a crash can neither skip this review nor repeat it.
-    let checking = queue.conn.unchecked_transaction().map_err(db)?;
+    let checking = queue.writing()?;
     checking
         .execute("UPDATE review SET checked_minute = ?1", params![now])
         .map_err(db)?;

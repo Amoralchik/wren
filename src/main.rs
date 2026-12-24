@@ -2,12 +2,15 @@
 //! See `docs/PLAN.md`.
 
 mod agent;
+mod backup;
 mod changes;
 mod channel;
 mod cli;
 mod daemon;
+mod heartbeat;
 mod jobs;
 mod memory;
+mod notices;
 mod review;
 mod settings;
 mod skills;

@@ -7,14 +7,17 @@ use std::fs::{File, TryLockError};
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::agent::Agent;
 use crate::agent::agent_loop::{Outcome, Progress, Purse};
+use crate::backup;
 use crate::channel::telegram::Telegram;
+use crate::heartbeat::Heartbeat;
 use crate::jobs::queue::{Job, Kind, Queue};
 use crate::jobs::worker;
 use crate::memory;
+use crate::notices;
 use crate::review;
 use crate::skills;
 use crate::spending::{self, Limits};
@@ -22,6 +25,8 @@ use crate::suggestions::{self, Target};
 use crate::watches;
 
 const IDLE_WAIT: Duration = Duration::from_secs(1);
+/// Before a failed backup is tried again.
+const BACKUP_RETRY: Duration = Duration::from_hours(1);
 
 /// Runs until the process is stopped. Returns only on a fatal error.
 pub fn run(data_dir: &Path) -> Result<Infallible, String> {
@@ -33,7 +38,9 @@ pub fn run(data_dir: &Path) -> Result<Infallible, String> {
 
     let recovered = queue.recover_interrupted()?;
     eprintln!("wren daemon started ({recovered} interrupted job(s) recovered)");
-    match telegram {
+    suggestions::finish_cut_off(&queue, data_dir);
+    let telegram = telegram.map(Arc::new);
+    match &telegram {
         Some(telegram) => start_channel(telegram, data_dir)?,
         None => eprintln!("telegram is not set up; jobs come from the command line only"),
     }
@@ -47,6 +54,9 @@ pub fn run(data_dir: &Path) -> Result<Infallible, String> {
     let reviews = review::schedule()?;
     spawn(data_dir, move |queue, data_dir| {
         watches::run(queue, data_dir, reviews.as_ref())
+    })?;
+    spawn(data_dir, move |queue, data_dir| {
+        look_after(queue, data_dir, telegram.as_deref())
     })?;
     let reflecting = Agent::from_settings(data_dir)?;
     spawn(data_dir, move |queue, data_dir| {
@@ -69,6 +79,37 @@ fn spawn(
         std::process::exit(1);
     });
     Ok(())
+}
+
+/// Makes the daily backup, and gives the outside monitor its sign of life.
+fn look_after(
+    queue: &Queue,
+    data_dir: &Path,
+    telegram: Option<&Telegram>,
+) -> Result<Infallible, String> {
+    let mut heartbeat = Heartbeat::from_settings();
+    let mut next_backup = Instant::now();
+    loop {
+        if Instant::now() >= next_backup && backup::is_due(queue, data_dir)? {
+            match backup::make(queue, data_dir) {
+                Ok(name) => eprintln!("backup {name} made"),
+                Err(error) => {
+                    eprintln!("wren: {error}");
+                    next_backup = Instant::now() + BACKUP_RETRY;
+                    // Once a day is enough to hear about it.
+                    let today = queue.today()?;
+                    let text = format!(
+                        "I could not make today's backup: {error}. I try again every hour."
+                    );
+                    notices::tell_once(queue, &format!("backup {today}"), &text)?;
+                }
+            }
+        }
+        if let Some(heartbeat) = &mut heartbeat {
+            heartbeat.beat(queue, telegram.is_none_or(Telegram::is_connected));
+        }
+        thread::sleep(IDLE_WAIT);
+    }
 }
 
 /// One lane of work: runs jobs of one kind, one at a time. Separate lanes
@@ -236,7 +277,7 @@ fn run_job(queue: &Queue, agent: &Agent, data_dir: &Path, job: &Job) -> Result<O
 
 /// Makes sure only one daemon uses the data folder: a second one would take
 /// the first one's running job for an interrupted one and run it again.
-fn lock(data_dir: &Path) -> Result<File, String> {
+pub fn lock(data_dir: &Path) -> Result<File, String> {
     let path = data_dir.join("daemon.lock");
     let file = File::create(&path)
         .map_err(|error| format!("could not create '{}': {error}", path.display()))?;
@@ -258,13 +299,12 @@ pub fn is_running(data_dir: &Path) -> bool {
         .is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
 }
 
-fn start_channel(telegram: Telegram, data_dir: &Path) -> Result<(), String> {
-    let telegram = Arc::new(telegram);
+fn start_channel(telegram: &Arc<Telegram>, data_dir: &Path) -> Result<(), String> {
     let database = crate::database_path(data_dir);
     let (incoming, outgoing) = (Queue::open(&database)?, Queue::open(&database)?);
 
-    let receiver = Arc::clone(&telegram);
+    let (receiver, sender) = (Arc::clone(telegram), Arc::clone(telegram));
     thread::spawn(move || receiver.receive(&incoming));
-    thread::spawn(move || telegram.deliver(&outgoing));
+    thread::spawn(move || sender.deliver(&outgoing));
     Ok(())
 }
