@@ -56,8 +56,9 @@ impl Service {
         let failed = |error: std::io::Error| format!("could not start the daemon: {error}");
         let log = File::create(self.log_path()).map_err(failed)?;
         let child = Command::new(std::env::current_exe().map_err(failed)?)
-            .arg("daemon")
-            .stdin(Stdio::null())
+            .args(["daemon", daemon::UNTIL_STDIN_CLOSES])
+            // Never written to. It closes with this window, and that stops her.
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()

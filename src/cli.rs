@@ -93,7 +93,8 @@ enum Command {
     Spending,
     Backup,
     Restore(Option<String>),
-    Daemon,
+    /// Whether it ends together with the window that started it.
+    Daemon(bool),
     Version,
     Help,
     Invalid(String),
@@ -145,7 +146,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Command {
         Some("spending") => Command::Spending,
         Some("backup") => Command::Backup,
         Some("restore") => Command::Restore(args.next()),
-        Some("daemon") => Command::Daemon,
+        Some("daemon") => {
+            Command::Daemon(args.next().as_deref() == Some(daemon::UNTIL_STDIN_CLOSES))
+        }
         Some("--version" | "-V") => Command::Version,
         Some("--help" | "-h") | None => Command::Help,
         Some(other) => Command::Invalid(format!("unknown argument '{other}'")),
@@ -188,7 +191,12 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
         Command::Spending => show_spending(),
         Command::Backup => make_backup(),
         Command::Restore(name) => restore(name.as_deref()),
-        Command::Daemon => daemon::run(&crate::data_dir()).map(|never| match never {}),
+        Command::Daemon(with_window) => {
+            if with_window {
+                daemon::stop_with_window();
+            }
+            daemon::run(&crate::data_dir()).map(|never| match never {})
+        }
         Command::Version => {
             println!("wren {VERSION}");
             Ok(ExitCode::SUCCESS)
@@ -543,6 +551,10 @@ mod tests {
 
     #[test]
     fn daemon_command() {
-        assert_eq!(parse_strs(&["daemon"]), Command::Daemon);
+        assert_eq!(parse_strs(&["daemon"]), Command::Daemon(false));
+        assert_eq!(
+            parse_strs(&["daemon", crate::daemon::UNTIL_STDIN_CLOSES]),
+            Command::Daemon(true)
+        );
     }
 }
