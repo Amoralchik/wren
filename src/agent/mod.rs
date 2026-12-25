@@ -10,7 +10,7 @@ pub mod tools;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agent_loop::{Budget, Outcome, Progress, Purse, Setup};
+use agent_loop::{Budget, Look, Outcome, Progress, Purse, Setup};
 use model::{Message, OpenAiCompatible};
 use tools::{NOTE, PROPOSE_CHANGE, SEARCH_JOURNAL, Tools, USE_SKILL, string_argument};
 
@@ -93,14 +93,7 @@ impl Agent {
         purse: &Purse,
     ) -> Result<Outcome, String> {
         let log = |line: &str| worker::log(&self.data_dir, job.id, line);
-        // Read per job, so the owner's edits to the lists apply at once.
-        let tools = Tools::load(
-            &self.data_dir,
-            SECRET_ENV
-                .iter()
-                .filter_map(|name| settings::get(name))
-                .collect(),
-        );
+        let tools = self.tools();
         let mut specs = Tools::specs();
         specs.push(Tools::journal_spec());
         let skills = skills::for_prompt(&self.data_dir);
@@ -137,32 +130,7 @@ impl Agent {
 
         let run_tool = |name: &str, arguments: &str| {
             log(&format!("tool {name} {arguments}"));
-            let result = if name == NOTE && job.kind.is_long() {
-                match string_argument(arguments, "text")
-                    .and_then(|text| worker::note(&self.data_dir, job.id, &text))
-                {
-                    Ok(()) => "noted".to_owned(),
-                    Err(error) => format!("error: {error}"),
-                }
-            } else if name == PROPOSE_CHANGE && job.kind == Kind::Review {
-                match self.propose_change(arguments) {
-                    Ok(()) => "sent to the owner, who decides".to_owned(),
-                    Err(error) => format!("error: {error}"),
-                }
-            } else if name == USE_SKILL {
-                match string_argument(arguments, "name") {
-                    Ok(skill) => skills::load(&self.data_dir, skill.trim())
-                        .unwrap_or_else(|| format!("error: there is no skill '{skill}'")),
-                    Err(error) => format!("error: {error}"),
-                }
-            } else if name == SEARCH_JOURNAL {
-                match string_argument(arguments, "words") {
-                    Ok(words) => memory::search_journal(&self.data_dir, &words),
-                    Err(error) => format!("error: {error}"),
-                }
-            } else {
-                tools.run(name, arguments)
-            };
+            let result = self.call_tool(&tools, job, name, arguments);
             log(&format!(
                 "result {}",
                 truncate(&result, LOGGED_RESULT_CHARS)
@@ -184,6 +152,48 @@ impl Agent {
 }
 
 impl Agent {
+    /// Read per job, so the owner's edits to the lists apply at once.
+    fn tools(&self) -> Tools {
+        Tools::load(
+            &self.data_dir,
+            SECRET_ENV
+                .iter()
+                .filter_map(|name| settings::get(name))
+                .collect(),
+        )
+    }
+
+    /// Runs the tool calls of an earlier check again, under today's safe
+    /// lists. Returns whether every one still returns the same. No calls
+    /// prove nothing.
+    pub fn still_the_same(&self, job: &Job, looks: &[Look]) -> bool {
+        let tools = self.tools();
+        !looks.is_empty()
+            && looks.iter().all(|look| {
+                look.returned(&self.call_tool(&tools, job, &look.tool, &look.arguments))
+            })
+    }
+
+    /// Runs one tool call. Failures come back as text for the model to read.
+    fn call_tool(&self, tools: &Tools, job: &Job, name: &str, arguments: &str) -> String {
+        let result = match name {
+            NOTE if job.kind.is_long() => string_argument(arguments, "text")
+                .and_then(|text| worker::note(&self.data_dir, job.id, &text))
+                .map(|()| "noted".to_owned()),
+            PROPOSE_CHANGE if job.kind == Kind::Review => self
+                .propose_change(arguments)
+                .map(|()| "sent to the owner, who decides".to_owned()),
+            USE_SKILL => string_argument(arguments, "name").and_then(|skill| {
+                skills::load(&self.data_dir, skill.trim())
+                    .ok_or_else(|| format!("there is no skill '{skill}'"))
+            }),
+            SEARCH_JOURNAL => string_argument(arguments, "words")
+                .map(|words| memory::search_journal(&self.data_dir, &words)),
+            _ => return tools.run(name, arguments),
+        };
+        result.unwrap_or_else(|error| format!("error: {error}"))
+    }
+
     fn propose_change(&self, arguments: &str) -> Result<(), String> {
         let path = string_argument(arguments, "path")?;
         let new = string_argument(arguments, "new_text")?;

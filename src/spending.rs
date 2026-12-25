@@ -20,6 +20,8 @@ const DEFAULT_MONTHLY: f64 = 30.0;
 /// The kind of the calls that look back on a finished job.
 const LOOKING_BACK: &str = "look back";
 const MOST_EXPENSIVE: u32 = 5;
+/// The part of a limit after which the owner is warned.
+const WARN_AT: f64 = 0.8;
 const REQUEST_CHARS: usize = 50;
 
 #[derive(Debug, Clone, Copy)]
@@ -106,24 +108,67 @@ fn totals(queue: &Queue) -> Result<(f64, f64), String> {
         .map_err(db)
 }
 
+/// What was spent in the running day or month, against its limit.
+struct Period {
+    whose: &'static str,
+    spent: f64,
+    limit: f64,
+    setting: &'static str,
+    until: &'static str,
+    format: &'static str,
+}
+
+impl Period {
+    /// The date or month and the limit, such as `2026-12-23 5`.
+    fn key(&self, queue: &Queue) -> Result<String, String> {
+        let date: String = queue
+            .conn
+            .query_row(
+                "SELECT strftime(?1, 'now', 'localtime')",
+                params![self.format],
+                |row| row.get(0),
+            )
+            .map_err(db)?;
+        Ok(format!("{date} {}", self.limit))
+    }
+}
+
+/// The month first: it matters longer.
+fn periods(queue: &Queue, limits: Limits) -> Result<[Period; 2], String> {
+    let (today, month) = totals(queue)?;
+    Ok([
+        Period {
+            whose: "this month's",
+            spent: month,
+            limit: limits.month,
+            setting: MONTHLY,
+            until: "next month",
+            format: "%Y-%m",
+        },
+        Period {
+            whose: "today's",
+            spent: today,
+            limit: limits.day,
+            setting: DAILY,
+            until: "tomorrow",
+            format: "%Y-%m-%d",
+        },
+    ])
+}
+
 /// The limit that is used up now, if there is one.
 pub fn reached(queue: &Queue, limits: Limits) -> Result<Option<Reached>, String> {
-    let (today, month) = totals(queue)?;
-    let (whose, limit, name, until, period) = if month >= limits.month {
-        ("this month's", limits.month, MONTHLY, "next month", "%Y-%m")
-    } else if today >= limits.day {
-        ("today's", limits.day, DAILY, "tomorrow", "%Y-%m-%d")
-    } else {
+    let periods = periods(queue, limits)?;
+    let Some(period) = periods.iter().find(|period| period.spent >= period.limit) else {
         return Ok(None);
     };
-    let period: String = queue
-        .conn
-        .query_row(
-            "SELECT strftime(?1, 'now', 'localtime')",
-            params![period],
-            |row| row.get(0),
-        )
-        .map_err(db)?;
+    let Period {
+        whose,
+        limit,
+        setting: name,
+        until,
+        ..
+    } = period;
     let used_up = format!("{whose} spending limit of ${limit:.2} is used up");
     Ok(Some(Reached {
         reason: format!("{used_up}. Try again {until}, or raise {name}"),
@@ -131,7 +176,7 @@ pub fn reached(queue: &Queue, limits: Limits) -> Result<Option<Reached>, String>
             "I am pausing: {used_up}. Watches and reviews go on {until}, and until then I cannot \
              answer questions. To go on now, raise {name}. /spending shows where it went."
         ),
-        key: format!("{period} {limit}"),
+        key: period.key(queue)?,
     }))
 }
 
@@ -140,21 +185,44 @@ pub fn paused(queue: &Queue) -> Result<bool, String> {
     Ok(reached(queue, Limits::from_settings()?)?.is_some())
 }
 
-/// What to tell the owner about a used-up limit, and the key to mark it with.
-pub fn unsent_news(queue: &Queue) -> Result<Option<(String, String)>, String> {
-    let Some(reached) = reached(queue, Limits::from_settings()?)? else {
-        return Ok(None);
+/// Limits that are nearly used up, as key and text.
+fn warnings(queue: &Queue, limits: Limits) -> Result<Vec<(String, String)>, String> {
+    periods(queue, limits)?
+        .iter()
+        .filter(|period| period.spent >= period.limit * WARN_AT)
+        .map(|period| {
+            let text = format!(
+                "${:.2} of {} spending limit of ${:.2} is spent. When it is used up I pause until \
+                 {}. /spending shows where it went, and {} raises it.",
+                period.spent, period.whose, period.limit, period.until, period.setting
+            );
+            Ok((format!("warned {}", period.key(queue)?), text))
+        })
+        .collect()
+}
+
+/// What to tell the owner about the limits, and the key to mark it with.
+pub fn unsent_news(queue: &Queue, limits: Limits) -> Result<Option<(String, String)>, String> {
+    // Once she pauses, a warning is no use any more.
+    let news = match reached(queue, limits)? {
+        Some(reached) => vec![(reached.key, reached.news)],
+        None => warnings(queue, limits)?,
     };
-    let told: Option<bool> = queue
-        .conn
-        .query_row(
-            "SELECT 1 FROM spending_news WHERE key = ?1",
-            params![reached.key],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(db)?;
-    Ok(told.is_none().then_some((reached.key, reached.news)))
+    for (key, text) in news {
+        let told: Option<bool> = queue
+            .conn
+            .query_row(
+                "SELECT 1 FROM spending_news WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        if told.is_none() {
+            return Ok(Some((key, text)));
+        }
+    }
+    Ok(None)
 }
 
 pub fn mark_sent(queue: &Queue, key: &str) -> Result<(), String> {
@@ -271,7 +339,7 @@ fn one_line(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Limits, mark_sent, overview, reached, record, totals};
+    use super::{Limits, mark_sent, overview, reached, record, totals, unsent_news};
     use crate::jobs::queue::tests::memory_queue;
     use crate::jobs::queue::{Job, Kind, Queue};
 
@@ -335,6 +403,36 @@ mod tests {
         let queue = memory_queue();
         mark_sent(&queue, "2026-12-23 5").expect("mark");
         mark_sent(&queue, "2026-12-23 5").expect("twice is fine");
+    }
+
+    #[test]
+    fn each_limit_warns_once_before_it_is_used_up() {
+        let queue = memory_queue();
+        let job = job(&queue, "disk?", Kind::Ask);
+        let news = |limits| {
+            let (key, text) = unsent_news(&queue, limits).expect("reads")?;
+            mark_sent(&queue, &key).expect("mark");
+            Some(text)
+        };
+        record(&queue, &job, false, Some(0.79)).expect("record");
+        assert_eq!(news(LIMITS), None);
+        record(&queue, &job, false, Some(0.02)).expect("record");
+        let warning = news(LIMITS).expect("a warning");
+        assert!(warning.starts_with("$0.81 of today's spending limit of $1.00"));
+        assert_eq!(news(LIMITS), None, "warned twice");
+
+        // The other limit has a warning of its own.
+        let tight = Limits {
+            month: 0.9,
+            ..LIMITS
+        };
+        assert!(news(tight).expect("a warning").contains("this month's"));
+        assert_eq!(news(tight), None);
+
+        // Used up is other news, and past it there is nothing to warn about.
+        record(&queue, &job, false, Some(0.3)).expect("record");
+        assert!(news(LIMITS).expect("news").starts_with("I am pausing"));
+        assert_eq!(news(LIMITS), None);
     }
 
     #[test]

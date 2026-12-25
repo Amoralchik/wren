@@ -17,7 +17,7 @@ She does three kinds of job:
 
 - **Ask**: a quick question about the server or a project, answered in a minute or two.
 - **Investigate**: a long task (minutes to hours) that ends in a written report.
-- **Watch**: a scheduled check that stays silent until something changes.
+- **Watch**: a scheduled check that stays silent until something changes, except for one reminder a day of an open problem.
 
 Over time she keeps memory and skills about you and the environment she runs in. They exist to serve your daily tasks and to improve the server and the deploy process, nothing else.
 
@@ -124,7 +124,7 @@ Rules:
 
 ## Build phases
 
-Thirteen small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
+Fourteen small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
 
 | # | Phase | What gets built | Done when |
 | --- | --- | --- | --- |
@@ -141,6 +141,7 @@ Thirteen small phases, one pull request each, and Wren is usable from phase 1. D
 | 10 | Deploy rehearsal (added on 2026-12-23) | The deploy guide followed in a Debian container with systemd, and its mistakes fixed | Every step of the guide works as written, and she survives a crash and a restart there |
 | 11 | Spending limits (added on 2026-12-23) | Every model call counted, a daily and a monthly limit, `wren spending` and `/spending` | With the day used up no model call is made, and raising the limit lets her go on |
 | 12 | Reliability (added on 2026-12-23) | Daily backups and `wren restore`, a heartbeat for an outside monitor, approved changes finished after a crash, `wren memory history` | She knows a fact again after her database is damaged and restored, a half-written file is completed at the next start, and the heartbeat stops while the chat is down |
+| 13 | Quieter watches (added on 2026-12-25) | No model call when a check finds everything as it was, a daily reminder of an open problem, a message when it recovers, a warning at 80% of a spending limit | An unchanged check makes no model call, the first check of a day still does, and a problem brings one reminder a day and one message when it is over |
 
 Phases 0 to 3 are the core. If you stop there you already have a working remote agent. Phases 6 to 8 are what make her yours.
 

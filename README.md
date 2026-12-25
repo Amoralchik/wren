@@ -23,7 +23,7 @@ One Rust binary, one SQLite file, no agent framework, no open ports. She works w
 
 ![The memory screen: a changed fact shown as a diff, and a new skill waiting for approval](docs/screenshots/memory.png)
 
-**Watches stay silent until something changes.** Say when to look and what to look for.
+**Watches stay silent until something changes.** Say when to look and what to look for. A problem that stays open is repeated once a day, and she tells you when it is over. A check that finds everything as it was costs nothing, except for the first one each day.
 
 ![The watches screen: three checks with their schedules and latest results](docs/screenshots/watches.png)
 
@@ -55,7 +55,7 @@ cp docs/safe-folders.example.txt data/safe-folders.txt
 - **Changes** to a file are shown to you line by line and written only after you approve. The old file and the diff are kept.
 - **Telegram**: only your user ID is answered.
 
-What she reads, including file contents and command output, is sent to the model provider you choose. Passwords and keys she recognises are blanked out first, but that catches common cases, not all of them. Model calls cost money; every job has a limit, and so do all jobs together: $5 a day and $30 a month unless you change it. Watches and weekly reviews run without you asking. The limits need a provider that reports what a call cost, as OpenRouter does; set one at the provider as well.
+What she reads, including file contents and command output, is sent to the model provider you choose. Passwords and keys she recognises are blanked out first, but that catches common cases, not all of them. Model calls cost money; every job has a limit, and so do all jobs together: $5 a day and $30 a month unless you change it. She warns you at 80%. Watches and weekly reviews run without you asking. The limits need a provider that reports what a call cost, as OpenRouter does; set one at the provider as well.
 
 ## Contributing
 

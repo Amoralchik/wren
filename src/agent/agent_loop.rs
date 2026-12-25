@@ -2,6 +2,7 @@
 //! answers or a budget runs out. It hands out its progress after every step,
 //! and can go on from any of them.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -83,14 +84,62 @@ impl Progress {
         done.then(|| last.content.clone().unwrap_or_default())
     }
 
+    /// Every tool call with what it returned.
+    fn looks(&self) -> Vec<Look> {
+        let calls = self.messages.iter().flat_map(|m| m.tool_calls.iter());
+        let results = self.messages.iter().filter(|m| m.role == "tool");
+        calls
+            .flatten()
+            .zip(results)
+            .map(|(call, result)| {
+                Look::new(
+                    &call.function.name,
+                    &call.function.arguments,
+                    result.content.as_deref().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
     fn outcome(self, answer: String, stopped: Option<String>) -> Outcome {
         Outcome {
+            looks: self.looks(),
             answer,
             turns: self.turns,
             cost_usd: self.cost_usd,
             stopped,
         }
     }
+}
+
+/// One tool call, and a fingerprint of its result: enough to see later
+/// whether it still returns the same, without keeping the text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Look {
+    pub tool: String,
+    pub arguments: String,
+    result: u64,
+}
+
+impl Look {
+    fn new(tool: &str, arguments: &str, result: &str) -> Self {
+        Self {
+            tool: tool.to_owned(),
+            arguments: arguments.to_owned(),
+            result: fingerprint(result),
+        }
+    }
+
+    pub fn returned(&self, result: &str) -> bool {
+        self.result == fingerprint(result)
+    }
+}
+
+/// Another Rust version may count differently. That costs one model call.
+fn fingerprint(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Debug)]
@@ -100,6 +149,8 @@ pub struct Outcome {
     pub cost_usd: f64,
     /// Set when a budget stopped the loop before the model finished.
     pub stopped: Option<String>,
+    /// What the answer is based on.
+    pub looks: Vec<Look>,
 }
 
 /// The owner's money, across all jobs.

@@ -32,7 +32,10 @@ const WATCH: &str = "\n\n\
     - Look at how things are now, and compare that with what the owner was last told.\n\
     - Small differences that do not matter for what is being watched, such as a time, a counter \
       or a percent more or less, are not a change.\n\
-    - Your last message must start with one word on its own line: SAME, CHANGED or FAILED.\n\
+    - Your last message must start with one of these on its own line: SAME, CHANGED PROBLEM, \
+      CHANGED OK or FAILED. The first check is never SAME.\n\
+    - PROBLEM is for a state the owner should do something about, such as a site that is down. \
+      They are reminded of it every day until it is OK. Everything else is OK, plain news too.\n\
     - Use FAILED, with the reason, when you could not find out how things are, for example \
       because a command is not allowed. Never guess.\n\
     - After SAME, write nothing more.\n\

@@ -317,9 +317,10 @@ impl Telegram {
         Ok(())
     }
 
-    /// Says once that a spending limit is used up, so silence is no riddle.
+    /// Says once that a spending limit is nearly used up, and once that it is,
+    /// so silence is no riddle.
     fn deliver_spending_news(&self, queue: &Queue) -> Result<(), String> {
-        let Some((key, news)) = spending::unsent_news(queue)? else {
+        let Some((key, news)) = spending::unsent_news(queue, Limits::from_settings()?)? else {
             return Ok(());
         };
         match self.send_text(None, &news) {
