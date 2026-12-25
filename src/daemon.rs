@@ -24,9 +24,21 @@ use crate::spending::{self, Limits};
 use crate::suggestions::{self, Target};
 use crate::watches;
 
+/// Option for a daemon that `wren ui` starts, see `stop_with_window`.
+pub const UNTIL_STDIN_CLOSES: &str = "--until-stdin-closes";
 const IDLE_WAIT: Duration = Duration::from_secs(1);
 /// Before a failed backup is tried again.
 const BACKUP_RETRY: Duration = Duration::from_hours(1);
+
+/// Ends this process when its standard input closes. The window that started
+/// it holds the other end, and the system closes that however the window ends:
+/// also when its terminal is closed or it crashes, and it cannot clean up.
+pub fn stop_with_window() {
+    thread::spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        std::process::exit(0);
+    });
+}
 
 /// Runs until the process is stopped. Returns only on a fatal error.
 pub fn run(data_dir: &Path) -> Result<Infallible, String> {
