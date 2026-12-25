@@ -139,7 +139,7 @@ The backups are on the same disk. To survive losing the server, copy them to ano
 rsync -a root@your-server:/var/lib/wren/backups/ wren-backups/
 ```
 
-To go back to one, stop her, list them, and pick a name:
+To go back to one, stop her, close `wren ui` and any waiting `wren ask`, list the backups, and pick a name:
 
 ```bash
 sudo systemctl stop wren
@@ -181,7 +181,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now wren-update.path
 ```
 
-She gets no extra rights from this. She can only ask for an update, and a separate service installs the newest `main` of the repository your checkout came from. Whoever can push to that repository decides what runs on your server, so use one you trust. To turn it off, run `sudo systemctl disable --now wren-update.path`.
+It works only when her data is in `/var/lib/wren`, as in this guide. She gets no extra rights from this. She can only ask for an update, and a separate service installs the newest `main` of the repository your checkout came from. Whoever can push to that repository decides what runs on your server, so use one you trust. To turn it off, run `sudo systemctl disable --now wren-update.path`.
 
 An update gets the newest version from GitHub and builds it, which takes a few minutes. Then it makes a backup, installs the new version and restarts her. If she does not stay up, the old version comes back by itself. It is kept as `/usr/local/bin/wren.previous`.
 

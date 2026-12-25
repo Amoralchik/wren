@@ -39,6 +39,10 @@ impl Message {
         Self::text("assistant", content)
     }
 
+    pub fn calls_tools(&self) -> bool {
+        self.tool_calls.iter().flatten().next().is_some()
+    }
+
     pub fn tool_result(tool_call_id: &str, content: &str) -> Self {
         Self {
             tool_call_id: Some(tool_call_id.to_owned()),
@@ -103,6 +107,50 @@ impl ToolSpec {
 pub struct Reply {
     pub message: Message,
     pub cost_usd: Option<f64>,
+    /// Why the model stopped, such as `stop`, `length` or `content_filter`.
+    pub finish_reason: Option<String>,
+    /// What some models say instead of an answer.
+    pub refusal: Option<String>,
+}
+
+impl Reply {
+    /// Why this reply is of no use, if so. Without an answer it needs tool
+    /// calls, and those only count when they were allowed.
+    pub fn problem(&self, may_call_tools: bool) -> Option<ModelError> {
+        let finish_reason = self.finish_reason.as_deref();
+        if finish_reason == Some("error") {
+            let text = "the model provider broke off in the middle of the answer";
+            return Some(ModelError::passing(text.to_owned()));
+        }
+        let calls_tools = may_call_tools && self.message.calls_tools();
+        let content = self.message.content.as_deref().unwrap_or_default();
+        if calls_tools || !content.trim().is_empty() {
+            return None;
+        }
+        if let Some(refusal) = &self.refusal {
+            let refusal = super::truncate(refusal, 500);
+            return Some(ModelError::lasting(format!("the model refused: {refusal}")));
+        }
+        Some(match finish_reason {
+            Some("content_filter") => ModelError::lasting(
+                "the model provider's content filter held the answer back".to_owned(),
+            ),
+            Some("length") => ModelError::passing(
+                "the model reached its length limit before it answered".to_owned(),
+            ),
+            _ => ModelError::passing("the model gave an empty answer".to_owned()),
+        })
+    }
+
+    /// Why the answer is not complete, if so.
+    pub fn cut_off(&self) -> Option<String> {
+        let by = match self.finish_reason.as_deref()? {
+            "length" => "the model's length limit",
+            "content_filter" => "the model provider's content filter",
+            _ => return None,
+        };
+        (!self.message.calls_tools()).then(|| format!("the answer was cut off by {by}"))
+    }
 }
 
 /// The only thing the agent loop knows about a model.
@@ -172,7 +220,17 @@ struct ChatResponse {
 
 #[derive(Deserialize)]
 struct Choice {
+    message: Answer,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    #[serde(flatten)]
     message: Message,
+    #[serde(default)]
+    refusal: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -248,8 +306,10 @@ fn parse_response(text: &str) -> Result<Reply, String> {
         .next()
         .ok_or("the model response had no choices")?;
     Ok(Reply {
-        message: choice.message,
+        message: choice.message.message,
         cost_usd,
+        finish_reason: choice.finish_reason,
+        refusal: choice.message.refusal,
     })
 }
 
@@ -279,6 +339,40 @@ mod tests {
                 .expect("a valid response should parse");
         assert_eq!(reply.message.content.as_deref(), Some("42"));
         assert_eq!(reply.cost_usd, None);
+    }
+
+    #[test]
+    fn a_reply_without_an_answer_is_a_problem() {
+        let reply = |finish: &str, message: &str| {
+            let text = format!(
+                r#"{{"choices":[{{"finish_reason":{finish},"message":{{"role":"assistant",{message}}}}}]}}"#
+            );
+            parse_response(&text).expect("a valid response should parse")
+        };
+        let call =
+            r#""content":null,"tool_calls":[{"id":"c","function":{"name":"n","arguments":""}}]"#;
+        for (finish, message, says, passing) in [
+            (r#""stop""#, r#""content":" \n""#, "empty", true),
+            ("null", r#""content":null"#, "empty", true),
+            (r#""length""#, r#""tool_calls":[]"#, "length limit", true),
+            (r#""content_filter""#, r#""content":"""#, "filter", false),
+            (r#""stop""#, r#""refusal":"I cannot""#, "I cannot", false),
+            (r#""error""#, r#""content":"The di""#, "broke off", true),
+        ] {
+            let problem = reply(finish, message).problem(true).expect("a problem");
+            assert!(problem.text.contains(says), "{}", problem.text);
+            assert_eq!(problem.passing, passing, "{}", problem.text);
+        }
+        assert_eq!(reply(r#""tool_calls""#, call).problem(true), None);
+        assert!(reply(r#""tool_calls""#, call).problem(false).is_some());
+
+        let whole = reply(r#""stop""#, r#""content":"42""#);
+        assert_eq!((whole.problem(true), whole.cut_off()), (None, None));
+        let half = reply(r#""length""#, r#""content":"4""#);
+        assert_eq!(half.problem(true), None);
+        assert!(half.cut_off().expect("cut off").contains("length limit"));
+        // Half a tool call comes back to the model as an error.
+        assert_eq!(reply(r#""length""#, call).cut_off(), None);
     }
 
     #[test]

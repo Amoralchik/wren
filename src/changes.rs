@@ -34,6 +34,16 @@ pub fn check(
     if why.is_empty() {
         return Err("say why, in one or two sentences".to_owned());
     }
+    let too_long = || {
+        Err(format!(
+            "it is longer than {MAX_UNITS} characters. Suggest a smaller change"
+        ))
+    };
+    // Before comparing the two, which takes memory for every pair of lines.
+    // The owner sees every line of both, so nothing that fits is refused.
+    if shown_units(old.unwrap_or_default()) > MAX_UNITS || shown_units(new) > MAX_UNITS {
+        return too_long();
+    }
     for text in [path, old.unwrap_or_default(), new, why] {
         if text.chars().any(is_hidden) {
             return Err("it has invisible characters, which the owner could not see".to_owned());
@@ -49,9 +59,7 @@ pub fn check(
     }
     let shown = details(old, new, why).encode_utf16().count() + path.len();
     if shown > MAX_UNITS {
-        return Err(format!(
-            "it is longer than {MAX_UNITS} characters. Suggest a smaller change"
-        ));
+        return too_long();
     }
     let real = resolve(data_dir, path, old.is_none())?;
     match old {
@@ -63,6 +71,13 @@ pub fn check(
         None => {}
     }
     Ok(shown_path(&real))
+}
+
+/// What the lines of a text take up in `details`, at the least: each has a
+/// sign and a space before it, and all but the last a line break after it.
+fn shown_units(text: &str) -> usize {
+    let lines = text.lines().map(|line| line.encode_utf16().count() + 3);
+    lines.sum::<usize>().saturating_sub(1)
 }
 
 /// What the owner gets to judge: the reason, then every line involved.
@@ -294,9 +309,10 @@ fn resolve(data_dir: &Path, path: &str, is_new: bool) -> Result<PathBuf, String>
         .canonicalize()
         .map_err(|error| format!("could not find the data folder: {error}"))?;
     let program = std::env::current_exe().and_then(|program| program.canonicalize());
+    // Her update runs as root, so its units matter even more.
     let own_service = real.components().any(|part| {
         let name = part.as_os_str().to_string_lossy().to_lowercase();
-        name.starts_with("wren.service")
+        name.starts_with("wren.service") || name.starts_with("wren-update.")
     });
     if real.starts_with(&data_dir) || program.is_ok_and(|program| program == real) || own_service {
         return Err(format!(
@@ -571,6 +587,8 @@ mod tests {
         for (file, content) in [
             (data.join("safe-commands.txt"), "df\n"),
             (server.join("wren.service"), "df\n"),
+            (server.join("wren-update.service"), "df\n"),
+            (server.join("wren-update.path"), "df\n"),
             (server.join("app.env"), "df\n"),
             (server.join("fine.conf"), "df\n"),
         ] {
@@ -587,6 +605,8 @@ mod tests {
             data.join("safe-commands.txt"),
             sneaky,
             server.join("wren.service"),
+            server.join("wren-update.service"),
+            server.join("wren-update.path"),
         ] {
             let error = refused(&own, Some("df"), "rm", "why");
             assert!(error.contains("part of Wren"), "{error}");
@@ -594,6 +614,7 @@ mod tests {
         for own in [
             data.join("new.txt"),
             server.join("wren.service.d").join("more.conf"),
+            server.join("wren-update.service.d").join("more.conf"),
         ] {
             std::fs::create_dir_all(own.parent().expect("a folder")).expect("create");
             assert!(refused(&own, None, "x", "why").contains("part of Wren"));
@@ -602,6 +623,9 @@ mod tests {
         assert!(refused(&fine, Some("df"), "password = hunter2", "why").contains("password"));
         assert!(refused(&fine, Some("df"), "r\u{202e}m", "why").contains("invisible"));
         assert!(refused(&fine, Some("df"), &"x\n".repeat(1500), "why").contains("longer"));
+        // Comparing these line by line would take terabytes.
+        let huge = "x\n".repeat(1_000_000);
+        assert!(refused(&fine, Some(&huge), &huge, "why").contains("longer"));
         assert!(refused(&fine, Some("df"), "x", "").contains("why"));
         assert!(refused(&fine, None, "x", "why").contains("exists already"));
         assert!(refused(&server, Some("df"), "x", "why").contains("regular file"));

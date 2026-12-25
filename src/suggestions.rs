@@ -5,8 +5,11 @@
 //! `<data>/memory` or `<data>/skills`, so it can be looked up and undone.
 //! Files on the server are not hers to version: see `changes`.
 
+use std::fs::{File as LockFile, TryLockError};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -21,6 +24,8 @@ const SKILL_PREFIX: &str = "skills/";
 const SERVER_PREFIX: &str = "file:";
 /// More than this would pile up when the owner does not answer.
 const MAX_WAITING_CHANGES: usize = 3;
+/// How long to wait for someone else who works on the files.
+const FILES_WAIT: Duration = Duration::from_secs(30);
 
 /// What a suggestion changes.
 #[derive(Debug, Clone, PartialEq)]
@@ -267,13 +272,39 @@ pub fn mark_sent(queue: &Queue, id: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// Held while files change or are copied, so the chat, the UI, the command
+/// line and a backup cannot work on them at the same time. This is not the
+/// lock of the database: copying and git take a while, and all her other work
+/// would have to wait for them.
+pub fn hold_files(data_dir: &Path) -> Result<LockFile, String> {
+    let path = data_dir.join("files.lock");
+    let failed = |error: std::io::Error| format!("could not lock '{}': {error}", path.display());
+    let file = LockFile::open(&path)
+        .or_else(|_| LockFile::create(&path))
+        .map_err(failed)?;
+    let deadline = Instant::now() + FILES_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err("her files are in use by a backup or another change".to_owned());
+            }
+            Err(TryLockError::Error(error)) => return Err(failed(error)),
+        }
+    }
+}
+
 /// Carries out the owner's word on a suggestion. Returns what happened, in
 /// words for the owner.
 pub fn judge(queue: &Queue, data_dir: &Path, id: i64, approve: bool) -> Result<String, String> {
-    // Held while the file changes, so the chat, the UI and the command line
-    // cannot work on it at the same time.
-    let judging = queue.writing()?;
-    let found = judging
+    // Held to the end. When storing the answer fails after the file changed,
+    // the suggestion still waits, and approving it again finds the change done.
+    let _files = hold_files(data_dir)?;
+    let found = queue
+        .conn
         .query_row(
             "SELECT id, file, change, base, why, status FROM suggestions WHERE id = ?1",
             params![id],
@@ -305,13 +336,13 @@ pub fn judge(queue: &Queue, data_dir: &Path, id: i64, approve: bool) -> Result<S
             "Not saved. I will not suggest it again.".to_owned(),
         )
     };
-    judging
+    queue
+        .conn
         .execute(
             "UPDATE suggestions SET status = ?2, judged_at = unixepoch() WHERE id = ?1",
             params![id, status],
         )
         .map_err(db)?;
-    judging.commit().map_err(db)?;
     // The text of a dropped change stays for the owner to compare.
     if status != "dropped" {
         changes::settled(data_dir, id);
@@ -416,8 +447,11 @@ fn save(data_dir: &Path, suggestion: &Suggestion) -> Result<String, Refused> {
 }
 
 /// Removes a skill, for the owner. Returns whether there was one.
-pub fn remove_skill(queue: &Queue, data_dir: &Path, name: &str) -> Result<bool, String> {
-    let removing = queue.writing()?;
+pub fn remove_skill(data_dir: &Path, name: &str) -> Result<bool, String> {
+    if skills::load(data_dir, name).is_none() {
+        return Ok(false);
+    }
+    let _files = hold_files(data_dir)?;
     if skills::load(data_dir, name).is_none() {
         return Ok(false);
     }
@@ -428,7 +462,6 @@ pub fn remove_skill(queue: &Queue, data_dir: &Path, name: &str) -> Result<bool, 
         .map_err(|error| format!("could not remove '{name}': {error}"))?;
     // Goes only when it is empty, so files the owner put there are safe.
     let _ = std::fs::remove_dir(skills::folder(data_dir).join(name));
-    removing.commit().map_err(db)?;
     commit(data_dir, &target, &format!("{}: removed", target.label()))?;
     Ok(true)
 }
@@ -649,8 +682,8 @@ mod tests {
             Some(by_hand)
         );
 
-        assert!(remove_skill(&queue, &dir, "check-backups").expect("removes"));
-        assert!(!remove_skill(&queue, &dir, "check-backups").expect("already gone"));
+        assert!(remove_skill(&dir, "check-backups").expect("removes"));
+        assert!(!remove_skill(&dir, "check-backups").expect("already gone"));
         assert!(skills::list(&dir).is_empty());
         assert_eq!(
             commits(&dir, "skills"),

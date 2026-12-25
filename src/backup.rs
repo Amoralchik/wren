@@ -13,7 +13,8 @@ use rusqlite::{Connection, OpenFlags, params};
 
 use crate::agent::tools::{SAFE_COMMANDS, SAFE_FOLDERS};
 use crate::daemon;
-use crate::jobs::queue::{Queue, db};
+use crate::jobs::queue::{Queue, create_private_file, db, lock_alone};
+use crate::suggestions;
 
 const DATABASE: &str = "wren.db";
 /// Folders that are saved and brought back.
@@ -85,8 +86,8 @@ fn try_make(queue: &Queue, data_dir: &Path) -> Result<String, String> {
     std::fs::create_dir_all(&new).map_err(failed)?;
     {
         // Suggestions are carried out under this lock, so no file is copied
-        // half changed.
-        let _still = queue.writing()?;
+        // half changed. Nothing else has to wait for it.
+        let _files = suggestions::hold_files(data_dir)?;
         for name in FOLDERS {
             copy(&data_dir.join(name), &new.join(name)).map_err(failed)?;
         }
@@ -100,6 +101,8 @@ fn try_make(queue: &Queue, data_dir: &Path) -> Result<String, String> {
     let path = database
         .to_str()
         .ok_or("the data folder has a name that is not plain text")?;
+    // SQLite fills an empty file, and leaves its permissions as they are.
+    create_private_file(&database).map_err(failed)?;
     // A whole and consistent copy, also while jobs are running.
     queue
         .conn
@@ -164,6 +167,8 @@ pub fn restore(data_dir: &Path, name: &str) -> Result<String, String> {
     // Held to the end, so she does not start in the middle.
     let _lock = daemon::lock(data_dir)
         .map_err(|error| format!("{error}. Stop her first, and close `wren ui`"))?;
+    let _alone = lock_alone(&crate::database_path(data_dir))
+        .map_err(|error| format!("{error}. Close it first"))?;
     if !list(data_dir).iter().any(|known| known == name) {
         return Err(format!("there is no backup '{name}'"));
     }
@@ -251,6 +256,17 @@ mod tests {
         let lock = crate::daemon::lock(&dir).expect("lock");
         assert!(restore(&dir, &name).expect_err("running").contains("Stop"));
         drop(lock);
+        // Nor while a window or a waiting question has the database open: it
+        // would go on with the file that was moved away.
+        let window = Queue::open(&crate::database_path(&dir)).expect("open");
+        let error = restore(&dir, &name).expect_err("in use");
+        assert!(error.contains("wren ui"), "{error}");
+        assert!(!folder(&dir).join("replaced-1").exists());
+        drop(window);
+        let alone = super::lock_alone(&crate::database_path(&dir)).expect("lock");
+        let error = Queue::open(&crate::database_path(&dir)).err();
+        assert!(error.expect("refused").contains("being restored"));
+        drop(alone);
         assert!(restore(&dir, "2001-01-01-000000").is_err());
         assert!(restore(&dir, "../jobs").is_err());
 
@@ -266,6 +282,21 @@ mod tests {
         assert_eq!(before.expect("kept"), "- new\n");
         assert_eq!(list(&dir), [name], "what was replaced is no backup");
         drop(queue);
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    /// Copying can take long, and every lane writes to the database.
+    #[test]
+    fn work_on_the_files_does_not_block_the_database() {
+        let (queue, dir) = data("files");
+        let files = crate::suggestions::hold_files(&dir).expect("lock");
+        let other = Queue::open(&crate::database_path(&dir)).expect("open");
+        other
+            .conn
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("set");
+        other.enqueue("disk?", Kind::Ask).expect("not blocked");
+        drop((queue, other, files));
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 

@@ -15,6 +15,9 @@ const SHORTEST_CALL: Duration = Duration::from_secs(30);
 const LONGEST_CALL: Duration = Duration::from_secs(300);
 /// Extra time to sum up once the budget is gone.
 const WRAP_UP_TIME: Duration = Duration::from_secs(120);
+/// How often a reply without an answer is asked for again. Unlike a call that
+/// failed, each of them costs money.
+const EMPTY_RETRIES: u32 = 2;
 
 /// When a conversation outgrows this, its oldest tool results are dropped
 /// until it is down to `SHRUNK_CHARS`.
@@ -44,6 +47,9 @@ pub struct Progress {
     pub cost_usd: f64,
     /// Time spent working, not counting any time the daemon was down.
     pub seconds: f64,
+    /// Why the answer at the end is not complete, if so.
+    #[serde(default)]
+    pub cut_off: Option<String>,
 }
 
 impl Progress {
@@ -61,6 +67,7 @@ impl Progress {
             turns: 0,
             cost_usd: 0.0,
             seconds: 0.0,
+            cut_off: None,
         }
     }
 
@@ -80,7 +87,7 @@ impl Progress {
     /// The model's answer, once its last reply asks for no more tools.
     fn answer(&self) -> Option<String> {
         let last = self.messages.last()?;
-        let done = last.role == "assistant" && last.tool_calls.iter().flatten().next().is_none();
+        let done = last.role == "assistant" && !last.calls_tools();
         done.then(|| last.content.clone().unwrap_or_default())
     }
 
@@ -192,7 +199,8 @@ pub fn run(setup: &Setup, mut progress: Progress) -> Result<Outcome, String> {
             (setup.save)(&progress);
         }
         if let Some(answer) = progress.answer() {
-            return Ok(progress.outcome(answer, None));
+            let cut_off = progress.cut_off.take();
+            return Ok(progress.outcome(answer, cut_off));
         }
         if let Some(reason) =
             over_budget(setup.budget, &progress).or_else(|| (setup.purse.closed)())
@@ -210,6 +218,7 @@ pub fn run(setup: &Setup, mut progress: Progress) -> Result<Outcome, String> {
         )?;
         progress.turns += 1;
         progress.cost_usd += reply.cost_usd.unwrap_or(0.0);
+        progress.cut_off = reply.cut_off();
         progress.messages.push(reply.message);
         progress.seconds = seconds_before + started.elapsed().as_secs_f64();
         (setup.save)(&progress);
@@ -217,7 +226,8 @@ pub fn run(setup: &Setup, mut progress: Progress) -> Result<Outcome, String> {
 }
 
 /// Calls the model, and again after a pause while the trouble may pass and
-/// there is time left.
+/// there is time left. A reply without an answer is trouble too. What such
+/// replies cost is part of the cost of the one that is returned.
 fn ask(
     setup: &Setup,
     messages: &[Message],
@@ -226,6 +236,8 @@ fn ask(
 ) -> Result<Reply, String> {
     let started = Instant::now();
     let mut waits = setup.budget.retry_waits.iter();
+    let mut empty = 0;
+    let mut wasted = 0.0;
     loop {
         let left = time_left.saturating_sub(started.elapsed());
         let ModelError { text, passing } = match setup.model.complete(&Request {
@@ -234,9 +246,18 @@ fn ask(
             may_call_tools,
             timeout: left.clamp(SHORTEST_CALL, LONGEST_CALL),
         }) {
-            Ok(reply) => {
+            Ok(mut reply) => {
                 (setup.purse.spent)(reply.cost_usd);
-                return Ok(reply);
+                let Some(problem) = reply.problem(may_call_tools) else {
+                    reply.cost_usd = reply.cost_usd.map(|cost| cost + wasted);
+                    return Ok(reply);
+                };
+                empty += 1;
+                wasted += reply.cost_usd.unwrap_or(0.0);
+                if empty > EMPTY_RETRIES || (setup.purse.closed)().is_some() {
+                    return Err(problem.text);
+                }
+                problem
             }
             Err(error) => error,
         };
@@ -257,6 +278,10 @@ fn wrap_up(setup: &Setup, mut progress: Progress, reason: String) -> Result<Outc
     let reply = ask(setup, &messages, false, WRAP_UP_TIME)
         .map_err(|error| format!("{reason}, and summing up failed: {error}"))?;
     progress.cost_usd += reply.cost_usd.unwrap_or(0.0);
+    let reason = match reply.cut_off() {
+        Some(cut_off) => format!("{reason}, and {cut_off}"),
+        None => reason,
+    };
     let answer = reply.message.content.unwrap_or_default();
     Ok(progress.outcome(answer, Some(reason)))
 }
@@ -352,6 +377,8 @@ mod tests {
         Reply {
             message: Message::assistant(text),
             cost_usd: Some(0.01),
+            finish_reason: None,
+            refusal: None,
         }
     }
 
@@ -371,6 +398,8 @@ mod tests {
                 ..Message::assistant("")
             },
             cost_usd: Some(0.01),
+            finish_reason: None,
+            refusal: None,
         }
     }
 
@@ -566,6 +595,44 @@ mod tests {
             go(&model, &budget(), start()).0.expect_err("fails"),
             "bad key"
         );
+    }
+
+    #[test]
+    fn an_empty_answer_is_asked_for_again_and_never_counts_as_done() {
+        let model = Scripted::new(vec![says(""), says(" \n"), says("40%")]);
+        let outcome = go(&model, &budget(), start()).0.expect("runs");
+        assert_eq!(outcome.answer, "40%");
+        assert!((outcome.cost_usd - 0.03).abs() < 1e-9, "all of them cost");
+
+        let patient = Budget {
+            retry_waits: &[Duration::ZERO; 6],
+            ..budget()
+        };
+        let model = Scripted::new((0..7).map(|_| says("")).collect());
+        let error = go(&model, &patient, start()).0.expect_err("fails");
+        assert!(error.contains("empty answer"), "{error}");
+        assert_eq!(model.seen.borrow().len(), 3);
+
+        // Not again once the money is gone.
+        let model = Scripted::new(vec![says(""), says("40%")]);
+        let (result, _) = go_with_purse(&model, &budget(), start(), 0.005);
+        assert!(result.is_err());
+        assert_eq!(model.seen.borrow().len(), 1);
+    }
+
+    #[test]
+    fn an_answer_that_was_cut_off_says_so_also_after_a_restart() {
+        let half = Reply {
+            finish_reason: Some("length".to_owned()),
+            ..says("The disk is")
+        };
+        let (result, steps) = go(&Scripted::new(vec![half]), &budget(), start());
+        let last = steps.last().expect("a saved step").clone();
+        let again = go(&Scripted::new(Vec::new()), &budget(), last).0;
+        for outcome in [result.expect("runs"), again.expect("runs")] {
+            assert_eq!(outcome.answer, "The disk is");
+            assert!(outcome.stopped.expect("a reason").contains("cut off"));
+        }
     }
 
     #[test]

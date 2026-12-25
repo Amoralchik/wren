@@ -174,7 +174,8 @@ impl Agent {
             })
     }
 
-    /// Runs one tool call. Failures come back as text for the model to read.
+    /// Runs one tool call. Failures come back as text for the model to read,
+    /// and no result leaves here without its secrets blanked out.
     fn call_tool(&self, tools: &Tools, job: &Job, name: &str, arguments: &str) -> String {
         let result = match name {
             NOTE if job.kind.is_long() => string_argument(arguments, "text")
@@ -189,9 +190,9 @@ impl Agent {
             }),
             SEARCH_JOURNAL => string_argument(arguments, "words")
                 .map(|words| memory::search_journal(&self.data_dir, &words)),
-            _ => return tools.run(name, arguments),
+            _ => tools.run(name, arguments),
         };
-        result.unwrap_or_else(|error| format!("error: {error}"))
+        tools.presentable(result.unwrap_or_else(|error| format!("error: {error}")))
     }
 
     fn propose_change(&self, arguments: &str) -> Result<(), String> {
@@ -245,6 +246,7 @@ impl Agent {
             };
             if calls.iter().any(loaded) {
                 let text = skills::load(&self.data_dir, &skill.name).unwrap_or_default();
+                let text = self.tools().presentable(text);
                 part(&format!("The skill {} that Wren used", skill.name), &text);
             }
         }
@@ -271,4 +273,68 @@ pub fn truncate(text: &str, max: usize) -> String {
     }
     let kept: String = text.chars().take(max).collect();
     format!("{kept}\n[truncated to {max} characters]")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use super::model::OpenAiCompatible;
+    use super::tools::{SEARCH_JOURNAL, Tools, USE_SKILL};
+    use super::{Agent, Budget};
+    use crate::jobs::queue::Kind;
+    use crate::jobs::queue::tests::memory_queue;
+    use crate::skills;
+
+    fn agent(data_dir: &Path) -> Agent {
+        let budget = || Budget {
+            turns: 1,
+            time: Duration::ZERO,
+            cost_usd: 1.0,
+            retry_waits: &[],
+        };
+        Agent {
+            model: OpenAiCompatible::new("http://127.0.0.1:9", String::new(), String::new()),
+            ask: budget(),
+            investigate: budget(),
+            data_dir: data_dir.to_owned(),
+        }
+    }
+
+    /// The owner may have written these by hand, with a password in them.
+    #[test]
+    fn skills_and_the_journal_come_without_secrets() {
+        let dir = std::env::temp_dir().join(format!("wren-own-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let skill = skills::path(&dir, "check-site");
+        let journal = dir.join("memory").join("journal").join("2026-12.md");
+        for (path, text) in [
+            (
+                &skill,
+                "When: asked\nDB_PASSWORD=hunter2\nkey: s3cret-key\n",
+            ),
+            (&journal, "- 2026-12-24 job 1: site? -> token: hunter2\n"),
+        ] {
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("create");
+            std::fs::write(path, text).expect("write");
+        }
+        let queue = memory_queue();
+        let id = queue.enqueue("site?", Kind::Ask).expect("enqueue");
+        let job = queue.get(id).expect("get").expect("the job");
+        let tools = Tools::load(&dir, vec!["s3cret-key".to_owned()]);
+        let call = |name, arguments| agent(&dir).call_tool(&tools, &job, name, arguments);
+        let skill = call(USE_SKILL, r#"{"name":"check-site"}"#);
+        let journal = call(SEARCH_JOURNAL, r#"{"words":"site"}"#);
+        std::fs::remove_dir_all(&dir).expect("clean up");
+        assert!(skill.contains("When: asked"), "{skill}");
+        assert!(journal.contains("job 1: site?"), "{journal}");
+        for text in [skill, journal] {
+            assert!(text.contains("[redacted]"), "{text}");
+            assert!(
+                !text.contains("hunter2") && !text.contains("s3cret"),
+                "{text}"
+            );
+        }
+    }
 }

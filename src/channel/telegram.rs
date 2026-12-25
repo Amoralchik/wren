@@ -36,8 +36,9 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 const CONTACT: Duration = Duration::from_mins(5);
 /// Telegram's limit for one message, in UTF-16 units.
 const MAX_MESSAGE_UNITS: usize = 4096;
-/// Leaves room for characters that count double.
-const MAX_LONG_CHARS: usize = 3500;
+/// The same for the text under a file.
+const MAX_CAPTION_UNITS: usize = 1024;
+const CUT: &str = "\n[cut to fit in one message]";
 const MAX_NOTE_CHARS: usize = 500;
 const STATUS_JOBS: u32 = 5;
 const APPROVE: &str = "yes";
@@ -110,6 +111,19 @@ struct Pressed {
     message_id: i64,
     #[serde(default)]
     text: Option<String>,
+    /// What a file has instead of a text.
+    #[serde(default)]
+    caption: Option<String>,
+}
+
+/// Something the owner must get all of, as a message or else as a file.
+struct Whole<'a> {
+    text: &'a str,
+    file_name: &'a str,
+    /// What goes in the file, and what under it.
+    content: &'a str,
+    caption: &'a str,
+    buttons: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -216,10 +230,14 @@ impl Telegram {
     /// Sends finished jobs back as they come up. Never returns.
     pub fn deliver(&self, queue: &Queue) -> Infallible {
         keep_going("deliver", DELIVER_WAIT, || {
-            self.deliver_finished(queue)?;
-            self.deliver_suggestions(queue)?;
-            self.deliver_spending_news(queue)?;
-            self.deliver_notices(queue)?;
+            // Trouble with one kind must not hold up the others.
+            let sent = [
+                self.deliver_finished(queue),
+                self.deliver_suggestions(queue),
+                self.deliver_spending_news(queue),
+                self.deliver_notices(queue),
+            ];
+            sent.into_iter().collect::<Result<(), String>>()?;
             worked(&self.delivered);
             Ok(())
         })
@@ -278,10 +296,10 @@ impl Telegram {
                 Ok(id) if watches::remove(queue, id)? => format!("Watch {id} removed."),
                 _ => "There is no such watch. /watches shows their numbers.".to_owned(),
             },
-            Action::Memory => truncate(&memory::overview(&self.data_dir), MAX_LONG_CHARS),
-            Action::Skills => truncate(&skills::overview(&self.data_dir), MAX_LONG_CHARS),
+            Action::Memory => memory::overview(&self.data_dir),
+            Action::Skills => skills::overview(&self.data_dir),
             Action::Skill(name) => match skills::load(&self.data_dir, name) {
-                Some(text) => truncate(&text, MAX_LONG_CHARS),
+                Some(text) => text,
                 None => "There is no such skill. /skills shows their names.".to_owned(),
             },
             Action::Spending => Limits::from_settings()
@@ -309,18 +327,22 @@ impl Telegram {
         Ok(())
     }
 
+    /// Only what Telegram accepted counts as delivered. One result that it
+    /// refuses is tried again later, and does not hold up the others.
     fn deliver_finished(&self, queue: &Queue) -> Result<(), String> {
+        let mut refused = Ok(());
         for (job, message_id) in queue.undelivered()? {
             match self.send_result(&job, message_id) {
                 Ok(()) => eprintln!("job {}: delivered", job.id),
                 Err(CallError::Rejected(error)) => {
-                    eprintln!("job {}: Telegram refused the result: {error}", job.id);
+                    refused = Err(format!("the result of job {} was refused: {error}", job.id));
+                    continue;
                 }
                 Err(CallError::Failed(error)) => return Err(error),
             }
             queue.mark_delivered(job.id)?;
         }
-        Ok(())
+        refused
     }
 
     /// Says once that a spending limit is nearly used up, and once that it is,
@@ -329,54 +351,41 @@ impl Telegram {
         let Some((key, news)) = spending::unsent_news(queue, Limits::from_settings()?)? else {
             return Ok(());
         };
-        match self.send_text(None, &news) {
-            Ok(()) => {}
-            Err(CallError::Rejected(error)) => {
-                eprintln!("spending: Telegram refused the news: {error}");
-            }
-            Err(CallError::Failed(error)) => return Err(error),
-        }
+        self.send_text(None, &news).map_err(CallError::into_text)?;
         spending::mark_sent(queue, &key)
     }
 
     fn deliver_notices(&self, queue: &Queue) -> Result<(), String> {
         for (key, text) in notices::unsent(queue)? {
-            match self.send_text(None, &truncate(&text, MAX_LONG_CHARS)) {
-                Ok(()) => {}
-                Err(CallError::Rejected(error)) => {
-                    eprintln!("notice {key}: Telegram refused it: {error}");
-                }
-                Err(CallError::Failed(error)) => return Err(error),
+            // Telegram would refuse a message without any text forever.
+            if !text.trim().is_empty() {
+                self.send_text(None, &text).map_err(CallError::into_text)?;
             }
             notices::mark_sent(queue, &key)?;
         }
         Ok(())
     }
 
-    /// Sends each suggestion with two buttons to judge it.
+    /// Sends each suggestion with two buttons to judge it, and all of it:
+    /// nothing is approved unseen.
     fn deliver_suggestions(&self, queue: &Queue) -> Result<(), String> {
         for suggestion in suggestions::unsent(queue)? {
             let button = |text: &str, verdict: &str| {
                 let data = format!("memory {} {verdict}", suggestion.id);
                 json!({"text": text, "callback_data": data})
             };
-            let request = json!({
-                "chat_id": self.owner_id,
-                "text": truncate(
-                    &format!("{}\n\n{}", suggestion.question(), suggestion.details()),
-                    MAX_LONG_CHARS,
-                ),
-                "reply_markup": {"inline_keyboard": [
+            let (question, details) = (suggestion.question(), suggestion.details());
+            let whole = Whole {
+                text: &format!("{question}\n\n{details}"),
+                file_name: &format!("suggestion-{}.md", suggestion.id),
+                content: &details,
+                caption: &format!("{question}\nIt is long, so all of it is in the file."),
+                buttons: Some(json!({"inline_keyboard": [
                     [button("Approve", APPROVE), button("Reject", REJECT)],
-                ]},
-            });
-            match self.call("sendMessage", &request) {
-                Ok(_) => {}
-                Err(CallError::Rejected(error)) => {
-                    eprintln!("suggestion {}: Telegram refused it: {error}", suggestion.id);
-                }
-                Err(CallError::Failed(error)) => return Err(error),
-            }
+                ]})),
+            };
+            self.send_whole(None, &whole)
+                .map_err(CallError::into_text)?;
             suggestions::mark_sent(queue, suggestion.id)?;
         }
         Ok(())
@@ -419,15 +428,21 @@ impl Telegram {
         )];
         // Puts the outcome under the suggestion, and takes the buttons away.
         if let Some(message) = &press.message {
-            let before = message.text.as_deref().unwrap_or_default();
-            calls.push((
-                "editMessageText",
-                json!({
-                    "chat_id": self.owner_id,
-                    "message_id": message.message_id,
-                    "text": format!("{before}\n\n{said}"),
-                }),
-            ));
+            let (method, name, before, max) = match (&message.text, &message.caption) {
+                (None, Some(caption)) => {
+                    ("editMessageCaption", "caption", caption, MAX_CAPTION_UNITS)
+                }
+                (text, _) => {
+                    let text = text.as_ref().unwrap_or(const { &String::new() });
+                    ("editMessageText", "text", text, MAX_MESSAGE_UNITS)
+                }
+            };
+            let mut request = json!({
+                "chat_id": self.owner_id,
+                "message_id": message.message_id,
+            });
+            request[name] = json!(with_outcome(before, &said, max));
+            calls.push((method, request));
         }
         for (method, request) in calls {
             if let Err(error) = self.call(method, &request) {
@@ -444,19 +459,44 @@ impl Telegram {
         } else {
             format!("{answer}\n\n{summary}")
         };
-        if text.encode_utf16().count() <= MAX_MESSAGE_UNITS {
-            self.send_text(message_id, &text)
-        } else {
-            self.send_file(
-                message_id,
-                &format!("job-{}.md", job.id),
-                answer,
-                &format!("The answer is long, so it is in the file.\n{summary}"),
-            )
-        }
+        let whole = Whole {
+            text: &text,
+            file_name: &format!("job-{}.md", job.id),
+            content: if answer.is_empty() { &text } else { answer },
+            caption: &if units(&text) > MAX_MESSAGE_UNITS {
+                format!("The answer is long, so it is in the file.\n{summary}")
+            } else {
+                summary
+            },
+            buttons: None,
+        };
+        self.send_whole(message_id, &whole)
     }
 
+    /// Sends a message, or a file when it is too long or refused.
+    fn send_whole(&self, reply_to: Option<i64>, whole: &Whole) -> Result<(), CallError> {
+        if units(whole.text) <= MAX_MESSAGE_UNITS {
+            match self.send_message(reply_to, whole.text, whole.buttons.as_ref()) {
+                Err(CallError::Rejected(error)) => {
+                    eprintln!("telegram: {}, trying a file: {error}", whole.file_name);
+                }
+                sent => return sent,
+            }
+        }
+        self.send_file(reply_to, whole)
+    }
+
+    /// Sends a text, cut when it is too long for one message.
     fn send_text(&self, reply_to: Option<i64>, text: &str) -> Result<(), CallError> {
+        self.send_message(reply_to, &fit(text, MAX_MESSAGE_UNITS), None)
+    }
+
+    fn send_message(
+        &self,
+        reply_to: Option<i64>,
+        text: &str,
+        buttons: Option<&Value>,
+    ) -> Result<(), CallError> {
         let mut request = json!({
             "chat_id": self.owner_id,
             "text": text,
@@ -465,23 +505,25 @@ impl Telegram {
         if let Some(message_id) = reply_to {
             request["reply_parameters"] = reply_parameters(message_id);
         }
+        if let Some(buttons) = buttons {
+            request["reply_markup"] = buttons.clone();
+        }
         self.call("sendMessage", &request).map(|_| ())
     }
 
-    fn send_file(
-        &self,
-        reply_to: Option<i64>,
-        name: &str,
-        content: &str,
-        caption: &str,
-    ) -> Result<(), CallError> {
+    fn send_file(&self, reply_to: Option<i64>, whole: &Whole) -> Result<(), CallError> {
         let owner_id = self.owner_id.to_string();
         let reply = reply_to.map(|id| reply_parameters(id).to_string());
-        let mut fields = vec![("chat_id", owner_id.as_str()), ("caption", caption)];
+        let caption = fit(whole.caption, MAX_CAPTION_UNITS);
+        let buttons = whole.buttons.as_ref().map(Value::to_string);
+        let mut fields = vec![("chat_id", owner_id.as_str()), ("caption", &caption)];
         if let Some(reply) = &reply {
             fields.push(("reply_parameters", reply));
         }
-        let (boundary, body) = multipart(&fields, name, content);
+        if let Some(buttons) = &buttons {
+            fields.push(("reply_markup", buttons));
+        }
+        let (boundary, body) = multipart(&fields, whole.file_name, whole.content);
         let response = self
             .agent
             .post(self.url("sendDocument"))
@@ -531,6 +573,33 @@ impl Telegram {
             CallError::Failed(error)
         })
     }
+}
+
+/// The length of a text as Telegram counts it. An emoji counts double.
+fn units(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// Cuts a text to this many units, and says so when it did.
+fn fit(text: &str, max: usize) -> String {
+    if units(text) <= max {
+        return text.to_owned();
+    }
+    let mut left = max.saturating_sub(units(CUT));
+    let kept = text.chars().take_while(|c| {
+        let fits = c.len_utf16() <= left;
+        left = left.saturating_sub(c.len_utf16());
+        fits
+    });
+    kept.chain(CUT.chars()).collect()
+}
+
+/// Puts the outcome under a message. When both are too long for one, more of
+/// the outcome stays: it is the news.
+fn with_outcome(before: &str, said: &str, max: usize) -> String {
+    let said = fit(said, max * 3 / 4);
+    let before = fit(before, max - units(&said) - 2);
+    format!("{before}\n\n{said}")
 }
 
 fn worked(last: &Mutex<Option<Instant>>) {
@@ -651,7 +720,9 @@ fn multipart(fields: &[(&str, &str)], file_name: &str, content: &str) -> (String
 mod tests {
     use serde_json::json;
 
-    use super::{Action, Incoming, Kind, action, multipart, read_press};
+    use super::{
+        Action, CUT, Incoming, Kind, action, fit, multipart, read_press, units, with_outcome,
+    };
 
     const OWNER: i64 = 42;
 
@@ -706,6 +777,25 @@ mod tests {
         for (text, expected) in cases {
             assert_eq!(action(OWNER, &message(OWNER, OWNER, text)), expected);
         }
+    }
+
+    #[test]
+    fn texts_are_cut_as_telegram_counts() {
+        assert_eq!(fit(&"é".repeat(100), 100), "é".repeat(100));
+        assert_eq!(fit(&"🎉".repeat(50), 100), "🎉".repeat(50));
+        for text in ["🎉".repeat(51), format!("a{}", "🎉".repeat(50))] {
+            let start: String = text.chars().take(9).collect();
+            let cut = fit(&text, 100);
+            assert!((98..=100).contains(&units(&cut)), "{cut}");
+            assert!(cut.starts_with(&start) && cut.ends_with(CUT), "{cut}");
+        }
+        assert_eq!(with_outcome("a", "b", 100), "a\n\nb");
+        let both = with_outcome(&"🎉".repeat(90), "Saved.", 100);
+        assert!(
+            units(&both) <= 100 && both.ends_with("\n\nSaved."),
+            "{both}"
+        );
+        assert!(units(&with_outcome(&"a".repeat(2000), &"b".repeat(2000), 1024)) <= 1024);
     }
 
     #[test]

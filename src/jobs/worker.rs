@@ -2,29 +2,55 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::queue::{Job, Kind, Queue};
+#[cfg(test)]
+use super::queue::Kind;
+use super::queue::{Job, Queue, is_busy};
 use crate::agent::agent_loop::{Outcome, Progress};
 use crate::watches;
 
+/// Before a result is stored again that the busy database did not take.
+const STORE_RETRY: Duration = Duration::from_millis(500);
+
+/// Runs a job that was claimed, and stores its result. Returns whether it
+/// succeeded.
+pub fn run(
+    queue: &Queue,
+    job: &Job,
+    run: &dyn Fn(&Job) -> Result<Outcome, String>,
+) -> Result<bool, String> {
+    let result = run(job);
+    loop {
+        let stored = match (&result, job.watch_id) {
+            (_, Some(watch_id)) => watches::settle(queue, job, watch_id, &result),
+            (Ok(outcome), None) => queue.finish(job.id, outcome),
+            (Err(error), None) => queue.fail(job.id, error),
+        };
+        match stored {
+            // The work is done and paid for, so it is worth waiting.
+            Err(error) if is_busy(&error) => {
+                eprintln!("job {}: {error}; storing the result again", job.id);
+                thread::sleep(STORE_RETRY);
+            }
+            stored => return stored.map(|()| result.is_ok()),
+        }
+    }
+}
+
 /// Runs the next queued job of this kind, if there is one. Returns its ID
 /// and whether it succeeded.
+#[cfg(test)]
 pub fn run_one(
     queue: &Queue,
     kind: Kind,
-    run: &dyn Fn(&Job) -> Result<Outcome, String>,
+    step: &dyn Fn(&Job) -> Result<Outcome, String>,
 ) -> Result<Option<(i64, bool)>, String> {
     let Some(job) = queue.claim_next(kind)? else {
         return Ok(None);
     };
-    let result = run(&job);
-    match (&result, job.watch_id) {
-        (_, Some(watch_id)) => watches::settle(queue, &job, watch_id, &result)?,
-        (Ok(outcome), None) => queue.finish(job.id, outcome)?,
-        (Err(error), None) => queue.fail(job.id, error)?,
-    }
-    Ok(Some((job.id, result.is_ok())))
+    Ok(Some((job.id, run(queue, &job, step)?)))
 }
 
 /// Where a job's log lives: `<data>/jobs/<id>/log`.
@@ -149,10 +175,12 @@ pub fn log(data_dir: &Path, job_id: i64, line: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::{log, log_path, run_one};
     use crate::jobs::queue::Kind;
     use crate::jobs::queue::tests::{memory_queue, outcome};
-    use crate::jobs::queue::{DONE, FAILED};
+    use crate::jobs::queue::{DONE, FAILED, Queue, is_busy};
 
     #[test]
     fn runs_a_queued_job_and_stores_the_answer() {
@@ -208,6 +236,36 @@ mod tests {
         let job = queue.get(id).expect("get").expect("the job");
         assert_eq!(job.status, DONE);
         assert_eq!(job.attempts, 2);
+    }
+
+    #[test]
+    fn a_result_waits_for_a_busy_database() {
+        let dir = std::env::temp_dir().join(format!("wren-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || {
+            let queue = Queue::open(&crate::database_path(&dir)).expect("open");
+            queue.conn.busy_timeout(Duration::ZERO).expect("set");
+            queue
+        };
+        let (queue, other) = (open(), open());
+        let id = queue.enqueue("disk?", Kind::Ask).expect("enqueue");
+        let job = queue.claim_next(Kind::Ask).expect("claim").expect("a job");
+        let (locked, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let writing = other.writing().expect("lock");
+                locked.send(()).expect("send");
+                std::thread::sleep(Duration::from_millis(300));
+                drop(writing);
+            });
+            wait.recv().expect("receive");
+            assert!(is_busy(&queue.fail(id, "x").expect_err("busy")));
+            let ran = super::run(&queue, &job, &|_| Ok(outcome("40%")));
+            assert_eq!(ran, Ok(true));
+        });
+        assert_eq!(queue.get(id).expect("get").expect("job").status, DONE);
+        drop(queue);
+        std::fs::remove_dir_all(&dir).expect("clean up");
     }
 
     #[test]

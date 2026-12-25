@@ -7,7 +7,8 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,8 +31,12 @@ pub const SAFE_FOLDERS: &str = "safe-folders.txt";
 const MAX_OUTPUT_CHARS: usize = 16_000;
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// More than the model ever sees; the rest of a chatty command is dropped.
-const MAX_COMMAND_BYTES: u64 = 1024 * 1024;
+const MAX_COMMAND_BYTES: usize = 1024 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for the rest of the output once a command has ended.
+/// Something it started can hold the pipes open for as long as it runs.
+const OUTPUT_TIMEOUT: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_millis(25);
 const SHELL_SYNTAX: &[char] = &[
     ';', '|', '&', '>', '<', '`', '$', '(', ')', '{', '}', '"', '\'', '\\', '\n', '\r',
 ];
@@ -187,23 +192,23 @@ impl Tools {
         )
     }
 
-    /// Runs one tool call. Failures come back as text for the model to read.
-    pub fn run(&self, name: &str, arguments: &str) -> String {
-        let result = match name {
+    /// Runs one tool call. The result is raw: see `presentable`.
+    pub fn run(&self, name: &str, arguments: &str) -> Result<String, String> {
+        match name {
             "shell" => string_argument(arguments, "command").and_then(|c| self.shell(&c)),
             "read_file" => string_argument(arguments, "path").and_then(|p| self.read_file(&p)),
             other => Err(format!("unknown tool '{other}'")),
-        };
-        let output = result.unwrap_or_else(|error| format!("error: {error}"));
-        // Before cutting: half a secret would not be recognised.
-        truncate(&self.without_secrets(output), MAX_OUTPUT_CHARS)
+        }
     }
 
-    fn without_secrets(&self, output: String) -> String {
+    /// What the model and the log may see of a tool result: without secrets,
+    /// and not too long.
+    pub fn presentable(&self, output: String) -> String {
         let output = self.secrets.iter().fold(output, |text, secret| {
             text.replace(secret.as_str(), REDACTED)
         });
-        redact(&output)
+        // Before cutting: half a secret would not be recognised.
+        truncate(&redact(&output), MAX_OUTPUT_CHARS)
     }
 
     fn read_file(&self, path: &str) -> Result<String, String> {
@@ -239,7 +244,7 @@ impl Tools {
                  Options need to be on the list too"
             ));
         }
-        run_command(&words)
+        run_command(&words, COMMAND_TIMEOUT)
     }
 
     fn is_safe(&self, words: &[&str]) -> bool {
@@ -306,11 +311,14 @@ pub fn string_argument(arguments: &str, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing string argument '{key}'"))
 }
 
-fn run_command(words: &[&str]) -> Result<String, String> {
+fn run_command(words: &[&str], timeout: Duration) -> Result<String, String> {
     let mut command = Command::new(words[0]);
     for name in SECRET_ENV {
         command.env_remove(name);
     }
+    // A group of its own, so all it starts can be stopped with it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command
         .args(&words[1..])
         .stdin(Stdio::null())
@@ -323,12 +331,13 @@ fn run_command(words: &[&str]) -> Result<String, String> {
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
 
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
             Ok(None) => {
+                kill_group(&child);
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -337,37 +346,97 @@ fn run_command(words: &[&str]) -> Result<String, String> {
         }
     };
 
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
+    let ended = |timeout| {
+        let deadline = Instant::now() + timeout;
+        while !(stdout.is_finished() && stderr.is_finished()) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(POLL);
+        }
+        true
+    };
+    let complete = ended(OUTPUT_TIMEOUT);
+    if !complete {
+        // Its threads end with the pipes. Never wait for that: whatever holds
+        // them open may have left the group.
+        kill_group(&child);
+        ended(POLL * 4);
+    }
+    let (stdout, stderr) = (stdout.text(), stderr.text());
 
     let header = match status {
         Some(status) => match status.code() {
             Some(code) => format!("exit code: {code}"),
             None => "ended by a signal".to_owned(),
         },
-        None => format!("killed after {} seconds", COMMAND_TIMEOUT.as_secs()),
+        None => format!("killed after {} seconds", timeout.as_secs()),
     };
     let mut output = format!("{header}\n{stdout}");
     if !stderr.trim().is_empty() {
         output.push_str("\nstderr:\n");
         output.push_str(&stderr);
     }
+    if !complete {
+        output.push_str("\n[it left something running, so some output may be missing]");
+    }
     Ok(output)
 }
 
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<String> {
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe
-                .by_ref()
-                .take(MAX_COMMAND_BYTES)
-                .read_to_end(&mut bytes);
-            // Keep reading, so the command is not stuck on a full pipe.
-            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-        }
+/// Kills a command with everything it started. The standard library kills
+/// single processes only.
+fn kill_group(child: &Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = child;
+}
+
+/// Output that is read on a thread of its own, as far as it got.
+struct Drain {
+    thread: thread::JoinHandle<()>,
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Drain {
+    fn is_finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+
+    fn text(&self) -> String {
+        let bytes = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
         String::from_utf8_lossy(&bytes).into_owned()
-    })
+    }
+}
+
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Drain {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&bytes);
+    let thread = thread::spawn(move || {
+        let Some(mut pipe) = pipe else { return };
+        let mut chunk = [0; 8192];
+        // Reads on when enough is kept, so the command is not stuck on a full
+        // pipe.
+        loop {
+            let length = match pipe.read(&mut chunk) {
+                Ok(0) => return,
+                Ok(length) => length,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            };
+            let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+            let room = MAX_COMMAND_BYTES.saturating_sub(kept.len());
+            kept.extend_from_slice(&chunk[..length.min(room)]);
+        }
+    });
+    Drain { thread, bytes }
 }
 
 fn read_text(path: &Path) -> std::io::Result<String> {
@@ -409,11 +478,31 @@ pub fn is_secret_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{SAFE_FOLDERS, Tools, is_secret_file, parse_safe_folders, parse_safe_list};
+    use super::{
+        SAFE_FOLDERS, Tools, is_secret_file, parse_safe_folders, parse_safe_list, run_command,
+    };
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
-    fn tools(safe_list: &str) -> Tools {
-        Tools {
+    /// Tools whose results come as the model sees them.
+    struct Presented(Tools);
+
+    impl std::ops::Deref for Presented {
+        type Target = Tools;
+        fn deref(&self) -> &Tools {
+            &self.0
+        }
+    }
+
+    impl Presented {
+        fn run(&self, name: &str, arguments: &str) -> String {
+            let result = self.0.run(name, arguments);
+            self.presentable(result.unwrap_or_else(|error| format!("error: {error}")))
+        }
+    }
+
+    fn tools(safe_list: &str) -> Presented {
+        Presented(Tools {
             safe_commands: parse_safe_list(safe_list),
             // The tests keep their files in these two.
             safe_folders: parse_safe_folders(&format!(
@@ -422,7 +511,7 @@ mod tests {
                 env!("CARGO_MANIFEST_DIR")
             )),
             secrets: vec!["s3cret-key".to_owned()],
-        }
+        })
     }
 
     #[test]
@@ -518,10 +607,10 @@ mod tests {
         }
         std::fs::write(root.join(SAFE_FOLDERS), list).expect("write");
         let read = |tools: &Tools, path: &Path| {
-            tools.run(
-                "read_file",
-                &serde_json::json!({ "path": path }).to_string(),
-            )
+            let arguments = serde_json::json!({ "path": path }).to_string();
+            tools
+                .run("read_file", &arguments)
+                .unwrap_or_else(|error| error)
         };
         let tools = Tools::load(&root, Vec::new());
         let inside = read(&tools, &open.join("a.txt"));
@@ -569,6 +658,32 @@ mod tests {
     fn a_safe_command_runs_and_reports_its_exit_code() {
         let output = tools("cargo --version").run("shell", r#"{"command":"cargo --version"}"#);
         assert!(output.starts_with("exit code: 0\ncargo "), "{output}");
+    }
+
+    /// What a command starts can hold its pipes open long after it ended.
+    #[test]
+    fn a_command_that_leaves_something_running_is_not_waited_for() {
+        #[cfg(unix)]
+        let (ends, hangs) = (
+            ["sh", "-c", "echo hi; sleep 9 &"],
+            ["sh", "-c", "echo hi; sleep 9 & sleep 9"],
+        );
+        #[cfg(windows)]
+        let (ends, hangs) = (
+            ["cmd", "/c", "echo hi& start /b ping -n 9 127.0.0.1"],
+            [
+                "cmd",
+                "/c",
+                "echo hi& start /b ping -n 9 127.0.0.1& ping -n 9 127.0.0.1",
+            ],
+        );
+        for (words, header) in [(ends, "exit code: 0"), (hangs, "killed after 1 seconds")] {
+            let started = Instant::now();
+            let output = run_command(&words, Duration::from_secs(1)).expect("runs");
+            assert!(started.elapsed() < Duration::from_secs(6), "{output}");
+            assert!(output.starts_with(header), "{output}");
+            assert!(output.contains("hi"), "{output}");
+        }
     }
 
     #[test]

@@ -346,16 +346,31 @@ fn remember_looks(queue: &Queue, watch_id: i64, outcome: &Outcome) -> Result<(),
     Ok(())
 }
 
-/// Stores a new state. A problem that only changes keeps its beginning.
-fn set_state(queue: &Queue, watch_id: i64, state: &str, is_problem: bool) -> Result<(), String> {
+/// Stores a new state. A problem that only changes keeps its beginning, and
+/// so does one the model said nothing about: only `OK` ends it. Either way the
+/// owner hears of it now, so the next reminder is a day away.
+fn set_state(
+    queue: &Queue,
+    watch_id: i64,
+    state: &str,
+    health: Option<Health>,
+) -> Result<(), String> {
     queue
         .conn
         .execute(
             "UPDATE watches SET state = ?2,
-                 problem_since = CASE WHEN ?3 THEN coalesce(problem_since, unixepoch()) END,
-                 reminded_at = CASE WHEN ?3 THEN unixepoch() END
+                 problem_since = CASE WHEN ?3 THEN coalesce(problem_since, unixepoch())
+                                      WHEN ?4 THEN NULL
+                                      ELSE problem_since END,
+                 reminded_at = CASE WHEN ?3 OR (problem_since IS NOT NULL AND NOT ?4)
+                                    THEN unixepoch() END
              WHERE id = ?1",
-            params![watch_id, state, is_problem],
+            params![
+                watch_id,
+                state,
+                health == Some(Health::Problem),
+                health == Some(Health::Ok)
+            ],
         )
         .map_err(db)?;
     Ok(())
@@ -393,7 +408,7 @@ pub fn settle(
                     }
                     _ => text.clone(),
                 };
-                set_state(queue, watch_id, &text, health == Some(Health::Problem))?;
+                set_state(queue, watch_id, &text, health)?;
             } else if let Some(problem) = problem
                 && let Some(days) = problem.days_to_remind()
             {
@@ -464,8 +479,8 @@ enum Verdict {
     Same,
     Changed {
         text: String,
-        /// `None` when the model did not say. Then nothing is claimed: no
-        /// recovery, and no reminders.
+        /// `None` when the model did not say. Then nothing is claimed: an
+        /// open problem stays open, and no new one starts.
         health: Option<Health>,
     },
 }
@@ -775,17 +790,29 @@ mod tests {
             Some("Error 500.")
         );
         assert_eq!(after(20, Ok("SAME")), None);
+        // Without a word on whether it is fine now, the trouble goes on.
+        assert_eq!(
+            after(1, Ok("CHANGED\nError 503.")).as_deref(),
+            Some("Error 503.")
+        );
+        assert_eq!(after(21, Ok("SAME")), None);
+        assert_eq!(
+            after(1, Ok("SAME")).as_deref(),
+            Some("Still a problem after 6 days:\nError 503.")
+        );
         assert!(
             list(&queue).expect("list")[0]
                 .describe()
-                .contains("a problem for 5 days")
+                .contains("a problem for 6 days")
         );
         assert_eq!(
             after(4, Ok("CHANGED OK\nThe site is up.")).as_deref(),
-            Some("Recovered after 6 days.\nThe site is up.")
+            Some("Recovered after 7 days.\nThe site is up.")
         );
         assert_eq!(state(&queue).as_deref(), Some("The site is up."));
         assert_eq!(after(48, Ok("SAME")), None);
+        assert!(after(1, Ok("CHANGED\nIt is slow.")).is_some());
+        assert_eq!(after(48, Ok("SAME")), None, "nobody called it a problem");
     }
 
     #[test]

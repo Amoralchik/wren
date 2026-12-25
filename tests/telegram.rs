@@ -24,6 +24,8 @@ struct World {
     refused_polls: usize,
     model_calls: usize,
     telegram_down: bool,
+    /// Telegram understands her, but says no to every message.
+    telegram_refuses: bool,
     model_hangs: bool,
     /// Makes an investigation hang once it has this many tool results.
     hangs_after: Option<usize>,
@@ -172,6 +174,17 @@ fn telegram(method: &str, body: String, world: &Mutex<World>) -> (&'static str, 
         world.refused_sends += 1;
         return ("502 Bad Gateway", json!({"ok": false}));
     }
+    // As the real one does, by its own way of counting.
+    let request: Value = serde_json::from_str(&body).unwrap_or_default();
+    let too_long = |name: &str, max| {
+        let text = request[name].as_str().unwrap_or_default();
+        text.encode_utf16().count() > max
+    };
+    if world.telegram_refuses || too_long("text", 4096) || too_long("caption", 1024) {
+        world.refused_sends += 1;
+        let error = json!({"ok": false, "description": "Bad Request"});
+        return ("400 Bad Request", error);
+    }
     world.sent.push((method.to_owned(), body));
     ("200 OK", json!({"ok": true, "result": {}}))
 }
@@ -242,6 +255,10 @@ fn reflection(body: &str) -> Value {
             "what she ran is missing: {body}"
         );
         "SKILL check-backups\nWhen: the owner asks to check the backups\n1. Read backups.txt\nEND"
+    } else if body.contains("plan the party") {
+        let steps = "🎉".repeat(2500);
+        let answer = format!("SKILL plan-party\nWhen: the owner plans a party\n1. {steps}\nEND");
+        return json!({"choices": [{"message": {"role": "assistant", "content": answer}}]});
     } else if body.contains("please remember") {
         "user.md\n+ Lives in Springfield"
     } else {
@@ -764,6 +781,57 @@ fn an_approved_improvement_is_applied_and_logged_with_its_diff() {
     drop(daemon);
     std::fs::remove_dir_all(&data_dir).expect("clean up");
     std::fs::remove_dir_all(&server).expect("clean up");
+}
+
+#[test]
+fn what_telegram_refuses_is_not_lost() {
+    let data_dir = temp_data_dir("refused");
+    let fake = Fake::start();
+    fake.change(|world| world.telegram_refuses = true);
+    fake.message(1, OWNER, "how full is the disk?");
+    let daemon = fake.daemon(&data_dir);
+    // The note that it is queued, then the report as a message and as a file.
+    fake.wait_for("refused sends", |world| world.refused_sends >= 3);
+    fake.change(|world| {
+        assert!(world.sent.is_empty());
+        world.telegram_refuses = false;
+    });
+    fake.wait_for("the answer", |world| answers(world) == 1);
+
+    // Within the limit of a skill, but too long for a message: an emoji
+    // counts double. The owner has to see all of it before approving.
+    fake.message(2, OWNER, "plan the party");
+    fake.wait_for("the suggestion", |world| {
+        world.sent.iter().any(|(method, body)| {
+            method == "sendDocument"
+                && body.contains("filename=\"suggestion-1.md\"")
+                && body.contains(&"🎉".repeat(2500))
+                && body.contains("memory 1 yes")
+        })
+    });
+    fake.change(|world| {
+        world
+            .updates
+            .push(json!({"update_id": 3, "callback_query": {
+                "id": "p", "from": {"id": OWNER}, "data": "memory 1 yes",
+                "message": {"message_id": 9, "caption": "Shall I save these steps?"},
+            }}));
+    });
+    fake.wait_for("the outcome", |world| {
+        world.sent.iter().any(|(method, body)| {
+            method == "editMessageCaption" && body.contains("steps?\\n\\nSaved")
+        })
+    });
+    fake.message(4, OWNER, "/skill plan-party");
+    fake.wait_for("the skill, cut to fit", |world| {
+        world
+            .sent
+            .iter()
+            .any(|(_, body)| body.contains("[cut to fit in one message]"))
+    });
+
+    drop(daemon);
+    std::fs::remove_dir_all(&data_dir).expect("clean up");
 }
 
 #[test]
