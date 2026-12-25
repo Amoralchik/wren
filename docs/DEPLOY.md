@@ -59,7 +59,7 @@ The service keeps retrying until she has a key and a model. Fill them in on the 
 
 The settings are saved in `/var/lib/wren/wren.env`, private to her user. After changing them later, run `sudo systemctl restart wren`.
 
-She stops at $5 a day and $30 a month for all jobs together. Change both on the Settings screen. `/spending` in the chat, or `wren spending`, shows where the money went. The limits only work when the provider reports what each call cost, so set a limit there too: on OpenRouter, each key can have one.
+She stops at $5 a day and $30 a month for all jobs together. She warns you in the chat at 80% of either. Change both on the Settings screen. `/spending` in the chat, or `wren spending`, shows where the money went. The limits only work when the provider reports what each call cost, so set a limit there too: on OpenRouter, each key can have one.
 
 ## 4. Check
 

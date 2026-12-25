@@ -3,6 +3,10 @@
 //! A watch keeps what the owner was last told. Every check is a job that
 //! compares the present with that, not with the check before it, so a slow
 //! drift is noticed too.
+//!
+//! When the tool calls of the last check all return the same again, nothing
+//! has changed and the model is not asked. The first check of each day always
+//! asks it: a backup that stopped looks the same day after day.
 
 pub mod schedule;
 
@@ -13,7 +17,7 @@ use std::time::Duration;
 
 use rusqlite::{OptionalExtension, Row, params};
 
-use crate::agent::agent_loop::Outcome;
+use crate::agent::agent_loop::{Look, Outcome};
 use crate::jobs::queue::{Job, Queue, db};
 use crate::jobs::worker;
 use crate::review;
@@ -25,8 +29,13 @@ const TICK: Duration = Duration::from_secs(1);
 const FAILURES_TO_TELL: u32 = 3;
 /// Silent checks kept per watch, to look into when something seems off.
 const KEPT_CHECKS: u32 = 10;
+const DAY: i64 = 24 * 60 * 60;
+/// Checks do not start on the second, and a day in spring has 23 hours. A
+/// reminder may come this much early, so it is not a whole check late.
+const EARLY: i64 = 2 * 60 * 60;
 
-const COLUMNS: &str = "id, request, schedule, state, failures, checked_minute, \
+const COLUMNS: &str = "id, request, schedule, state, failures, checked_minute, problem_since, \
+    reminded_at, unixepoch(), \
     (SELECT datetime(max(finished_at), 'unixepoch', 'localtime') FROM jobs
      WHERE watch_id = watches.id)";
 
@@ -42,8 +51,39 @@ pub struct Watch {
     pub failures: u32,
     /// Runs up to this minute, in local time, are dealt with.
     checked_minute: i64,
+    pub problem: Option<Problem>,
     /// Local time, as `YYYY-MM-DD HH:MM:SS`.
     pub last_check: Option<String>,
+}
+
+/// A state the owner should do something about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Problem {
+    /// How long it has been there.
+    seconds: i64,
+    /// Since the owner was told, or last reminded.
+    since_reminder: i64,
+}
+
+impl Problem {
+    /// Whole days to move the last reminder by, when it is time for one.
+    /// Whole days keep it at the time of day the owner first heard of it.
+    fn days_to_remind(self) -> Option<i64> {
+        let days = (self.since_reminder + EARLY) / DAY;
+        (days > 0).then_some(days)
+    }
+}
+
+/// Such as `3 hours`, rounded down.
+fn duration(seconds: i64) -> String {
+    let minutes = seconds / 60;
+    let (count, unit) = match minutes {
+        ..1 => return "less than a minute".to_owned(),
+        1..60 => (minutes, "minute"),
+        60..1440 => (minutes / 60, "hour"),
+        _ => (minutes / 1440, "day"),
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
 impl Watch {
@@ -55,7 +95,17 @@ impl Watch {
             state: row.get(3)?,
             failures: row.get(4)?,
             checked_minute: row.get(5)?,
-            last_check: row.get(6)?,
+            problem: match (row.get::<_, Option<i64>>(6)?, row.get::<_, Option<i64>>(7)?) {
+                (Some(since), Some(reminded_at)) => {
+                    let now: i64 = row.get(8)?;
+                    Some(Problem {
+                        seconds: now - since,
+                        since_reminder: now - reminded_at,
+                    })
+                }
+                _ => None,
+            },
+            last_check: row.get(9)?,
         })
     }
 
@@ -80,6 +130,9 @@ impl Watch {
             format!("{}. {} ({})", self.id, self.request, self.schedule),
             format!("   {}", state.trim().replace('\n', "\n   ")),
         ];
+        if let Some(problem) = self.problem {
+            lines.push(format!("   a problem for {}", duration(problem.seconds)));
+        }
         if let Some(last_check) = &self.last_check {
             lines.push(format!("   last check: {last_check}"));
         }
@@ -244,6 +297,70 @@ fn local_minute(queue: &Queue) -> Result<i64, String> {
         .map_err(db)
 }
 
+/// What the last check of a watch looked at, if the model judged it today.
+pub fn looks_of_today(queue: &Queue, watch_id: i64) -> Result<Vec<Look>, String> {
+    let looks: Option<String> = queue
+        .conn
+        .query_row(
+            "SELECT looks FROM watches
+             WHERE id = ?1 AND looks IS NOT NULL AND looked_day = date('now', 'localtime')",
+            params![watch_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db)?;
+    // Looks that cannot be read only cost a model call.
+    Ok(looks
+        .and_then(|looks| serde_json::from_str(&looks).ok())
+        .unwrap_or_default())
+}
+
+/// The result of a check that found everything as it was.
+pub fn unchanged() -> Outcome {
+    Outcome {
+        answer: "SAME".to_owned(),
+        turns: 0,
+        cost_usd: 0.0,
+        stopped: None,
+        looks: Vec::new(),
+    }
+}
+
+/// Remembers what the model judged. A check that ran out of its budget may
+/// not have seen everything, so the next one asks the model again.
+fn remember_looks(queue: &Queue, watch_id: i64, outcome: &Outcome) -> Result<(), String> {
+    // From `unchanged`: what is stored still holds.
+    if outcome.turns == 0 {
+        return Ok(());
+    }
+    let looks = (outcome.stopped.is_none() && !outcome.looks.is_empty())
+        .then(|| serde_json::to_string(&outcome.looks).map_err(|error| error.to_string()))
+        .transpose()?;
+    queue
+        .conn
+        .execute(
+            "UPDATE watches SET looks = ?2, looked_day = date('now', 'localtime') WHERE id = ?1",
+            params![watch_id, looks],
+        )
+        .map_err(db)?;
+    Ok(())
+}
+
+/// Stores a new state. A problem that only changes keeps its beginning.
+fn set_state(queue: &Queue, watch_id: i64, state: &str, is_problem: bool) -> Result<(), String> {
+    queue
+        .conn
+        .execute(
+            "UPDATE watches SET state = ?2,
+                 problem_since = CASE WHEN ?3 THEN coalesce(problem_since, unixepoch()) END,
+                 reminded_at = CASE WHEN ?3 THEN unixepoch() END
+             WHERE id = ?1",
+            params![watch_id, state, is_problem],
+        )
+        .map_err(db)?;
+    Ok(())
+}
+
 /// Stores the result of a check, and decides whether the owner hears of it.
 pub fn settle(
     queue: &Queue,
@@ -256,32 +373,47 @@ pub fn settle(
     let watch = get(queue, watch_id)?;
     let first = watch.as_ref().is_some_and(|watch| watch.state.is_none());
     let failures = watch.as_ref().map_or(0, |watch| watch.failures);
+    let problem = watch.as_ref().and_then(|watch| watch.problem);
+    let told = watch.as_ref().and_then(|watch| watch.state.as_deref());
 
-    let checked = result.as_ref().map_err(Clone::clone).and_then(|outcome| {
-        let (changed, text) = read_verdict(&outcome.answer, first)?;
-        Ok((outcome, changed, text))
-    });
+    let checked = result
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|outcome| Ok((outcome, read_verdict(&outcome.answer, first)?)));
     let mut speak = false;
     match checked {
-        Ok((outcome, changed, text)) => {
+        Ok((outcome, verdict)) => {
             let mut answer = outcome.answer.clone();
-            if changed {
+            if let Verdict::Changed { text, health } = verdict {
                 speak = true;
-                answer = if first {
-                    format!("Watching from now on. This is how it is:\n{text}")
-                } else {
-                    text.clone()
+                answer = match problem {
+                    _ if first => format!("Watching from now on. This is how it is:\n{text}"),
+                    Some(problem) if health == Some(Health::Ok) => {
+                        format!("Recovered after {}.\n{text}", duration(problem.seconds))
+                    }
+                    _ => text.clone(),
                 };
+                set_state(queue, watch_id, &text, health == Some(Health::Problem))?;
+            } else if let Some(problem) = problem
+                && let Some(days) = problem.days_to_remind()
+            {
+                speak = true;
+                answer = format!(
+                    "Still a problem after {}:\n{}",
+                    duration(problem.seconds),
+                    told.unwrap_or_default()
+                );
                 settling
                     .execute(
-                        "UPDATE watches SET state = ?2 WHERE id = ?1",
-                        params![watch_id, text],
+                        "UPDATE watches SET reminded_at = reminded_at + ?2 WHERE id = ?1",
+                        params![watch_id, days * DAY],
                     )
                     .map_err(db)?;
             } else if failures >= FAILURES_TO_TELL {
                 speak = true;
                 "The checks work again, and nothing has changed.".clone_into(&mut answer);
             }
+            remember_looks(queue, watch_id, outcome)?;
             set_failures(queue, watch_id, 0)?;
             queue.finish(
                 job.id,
@@ -290,6 +422,7 @@ pub fn settle(
                     turns: outcome.turns,
                     cost_usd: outcome.cost_usd,
                     stopped: outcome.stopped.clone(),
+                    looks: Vec::new(),
                 },
             )?;
         }
@@ -320,41 +453,77 @@ fn set_failures(queue: &Queue, watch_id: i64, failures: u32) -> Result<(), Strin
     Ok(())
 }
 
-/// Reads `SAME`, `CHANGED` or `FAILED` from the first line, and the text
-/// after it. `FAILED` is an error, like a check that did not run at all.
-/// The first check has nothing to compare, so its state is always news.
-fn read_verdict(answer: &str, first: bool) -> Result<(bool, String), String> {
-    let answer = answer.trim();
-    // Models like to dress the word up, as in "**CHANGED**:".
-    let start = answer.trim_start_matches(|c: char| !c.is_alphanumeric());
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Health {
+    Ok,
+    Problem,
+}
+
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Same,
+    Changed {
+        text: String,
+        /// `None` when the model did not say. Then nothing is claimed: no
+        /// recovery, and no reminders.
+        health: Option<Health>,
+    },
+}
+
+/// Splits off the first word. Models like to dress it up, as in
+/// "**CHANGED**:".
+fn first_word(text: &str) -> (&str, &str) {
+    let start = text.trim_start_matches(|c: char| !c.is_alphanumeric());
     let length = start
         .find(|c: char| !c.is_alphanumeric())
         .unwrap_or(start.len());
-    let (word, rest) = start.split_at(length);
-    let changed = match word {
-        "SAME" | "UNCHANGED" => Some(false),
-        "CHANGED" => Some(true),
-        _ => None,
-    };
-    let text = match changed {
-        Some(_) => rest
-            .trim_start_matches(|c: char| c.is_whitespace() || "*:.`_#-".contains(c))
-            .to_owned(),
-        None => answer.to_owned(),
-    };
-    if word == "FAILED" {
-        let reason = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
-        return Err(format!("the check was not possible: {reason}"));
+    start.split_at(length)
+}
+
+/// Splits off `OK` or `PROBLEM`, if the text starts with it.
+fn read_health(text: &str) -> (Option<Health>, &str) {
+    match first_word(text) {
+        ("OK", rest) => (Some(Health::Ok), rest),
+        ("PROBLEM", rest) => (Some(Health::Problem), rest),
+        _ => (None, text),
     }
-    match changed {
-        Some(false) if !first => Ok((false, text)),
-        _ if text.is_empty() => Err("the check gave no result".to_owned()),
-        None if !first => Err(format!(
-            "the check did not say SAME or CHANGED: {}",
-            crate::agent::truncate(answer, 200)
-        )),
-        _ => Ok((true, text)),
+}
+
+/// Reads `SAME`, `CHANGED OK`, `CHANGED PROBLEM` or `FAILED` from the first
+/// line, and the text after it. `FAILED` is an error, like a check that did
+/// not run at all. The first check has nothing to compare, so its state is
+/// always news.
+fn read_verdict(answer: &str, first: bool) -> Result<Verdict, String> {
+    let answer = answer.trim();
+    let (word, rest) = first_word(answer);
+    let (health, text) = match word {
+        "FAILED" => {
+            let reason = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
+            return Err(format!("the check was not possible: {reason}"));
+        }
+        "SAME" | "UNCHANGED" if !first => return Ok(Verdict::Same),
+        "SAME" | "UNCHANGED" | "CHANGED" => read_health(rest),
+        _ if first => read_health(answer),
+        _ => {
+            return Err(format!(
+                "the check did not say SAME or CHANGED: {}",
+                crate::agent::truncate(answer, 200)
+            ));
+        }
+    };
+    // What is left of the first line. An untouched answer stays as it is.
+    let text = if text.len() == answer.len() {
+        text
+    } else {
+        text.trim_start_matches(|c: char| c.is_whitespace() || "*:.`_#-".contains(c))
+    };
+    if text.is_empty() {
+        return Err("the check gave no result".to_owned());
     }
+    Ok(Verdict::Changed {
+        text: text.to_owned(),
+        health,
+    })
 }
 
 /// Deletes all but the latest silent checks, so a watch that runs for years
@@ -382,9 +551,10 @@ fn forget_old_checks(queue: &Queue) -> Result<Vec<i64>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        KEPT_CHECKS, add, enqueue_check, forget_old_checks, list, local_minute, read_verdict,
-        remove, tick,
+        Health, KEPT_CHECKS, Verdict, add, duration, enqueue_check, forget_old_checks, list,
+        local_minute, looks_of_today, read_verdict, remove, tick, unchanged,
     };
+    use crate::agent::agent_loop::{Look, Outcome};
     use crate::jobs::queue::tests::{memory_queue, outcome};
     use crate::jobs::queue::{Kind, Queue};
     use crate::jobs::worker::run_one;
@@ -555,17 +725,147 @@ mod tests {
         assert!(list(&queue).expect("list").is_empty());
     }
 
+    /// Makes the open problem this much older.
+    fn wait(queue: &Queue, hours: i64) {
+        queue
+            .conn
+            .execute(
+                "UPDATE watches SET problem_since = problem_since - ?1 * 3600,
+                                    reminded_at = reminded_at - ?1 * 3600",
+                [hours],
+            )
+            .expect("update");
+    }
+
+    #[test]
+    fn an_open_problem_is_reminded_of_once_a_day_until_it_recovers() {
+        let queue = memory_queue();
+        add(&queue, "every 1h is the site up?").expect("adds");
+        assert!(check(&queue, Ok("CHANGED OK\nThe site is up.")).is_some());
+        let mut now = local_minute(&queue).expect("now");
+        let mut after = |hours, answer| {
+            wait(&queue, hours);
+            now += 60;
+            tick(&queue, now).expect("tick");
+            check(&queue, answer)
+        };
+        assert_eq!(after(48, Ok("SAME")), None, "fine is no problem");
+        assert_eq!(
+            after(1, Ok("CHANGED PROBLEM\nError 502.")).as_deref(),
+            Some("Error 502.")
+        );
+        assert_eq!(after(20, Ok("SAME")), None);
+        // A check that failed knows nothing about the problem.
+        assert_eq!(after(4, Err("busy")), None);
+        assert_eq!(
+            after(1, Ok("SAME")).as_deref(),
+            Some("Still a problem after 1 day:\nError 502.")
+        );
+        // The next one is due a day after the first, not after the reminder.
+        assert_eq!(after(20, Ok("SAME")), None);
+        assert!(after(2, Ok("SAME")).expect("due").contains("Still"));
+        assert_eq!(after(1, Ok("SAME")), None);
+        // Three silent days, such as a used-up budget, are one reminder.
+        assert!(after(72, Ok("SAME")).expect("due").contains("5 days"));
+        assert_eq!(after(1, Ok("SAME")), None);
+
+        // Another problem is still the same trouble.
+        assert_eq!(
+            after(1, Ok("CHANGED PROBLEM\nError 500.")).as_deref(),
+            Some("Error 500.")
+        );
+        assert_eq!(after(20, Ok("SAME")), None);
+        assert!(
+            list(&queue).expect("list")[0]
+                .describe()
+                .contains("a problem for 5 days")
+        );
+        assert_eq!(
+            after(4, Ok("CHANGED OK\nThe site is up.")).as_deref(),
+            Some("Recovered after 6 days.\nThe site is up.")
+        );
+        assert_eq!(state(&queue).as_deref(), Some("The site is up."));
+        assert_eq!(after(48, Ok("SAME")), None);
+    }
+
+    #[test]
+    fn what_a_check_looked_at_counts_for_its_day_only() {
+        let queue = memory_queue();
+        add(&queue, "every 1h disk?").expect("adds");
+        let looks: Vec<Look> = serde_json::from_str(
+            r#"[{"tool":"shell","arguments":"{\"command\":\"df\"}","result":7}]"#,
+        )
+        .expect("looks");
+        let now = local_minute(&queue).expect("now");
+        let run = |hour: i64, answer: &str, stopped: Option<&str>| {
+            tick(&queue, now + hour * 60).expect("tick");
+            run_one(&queue, Kind::Watch, &|_| {
+                Ok(Outcome {
+                    looks: looks.clone(),
+                    stopped: stopped.map(str::to_owned),
+                    ..outcome(answer)
+                })
+            })
+            .expect("runs");
+            looks_of_today(&queue, 1).expect("reads")
+        };
+        assert_eq!(run(0, "CHANGED OK\n40%", None), looks);
+        run_one(&queue, Kind::Watch, &|_| Ok(unchanged())).expect("runs");
+        assert_eq!(looks_of_today(&queue, 1), Ok(looks.clone()));
+
+        // Cut short, so it may have missed something.
+        assert_eq!(run(1, "SAME", Some("turn budget used up")), []);
+        assert_eq!(run(2, "SAME", None), looks);
+
+        queue
+            .conn
+            .execute(
+                "UPDATE watches SET looked_day = date(looked_day, '-1 day')",
+                [],
+            )
+            .expect("update");
+        assert_eq!(looks_of_today(&queue, 1), Ok(Vec::new()));
+        // A check that was not possible proves nothing about today.
+        assert_eq!(run(3, "FAILED\nno curl", None), []);
+    }
+
+    #[test]
+    fn durations() {
+        for (seconds, words) in [
+            (59, "less than a minute"),
+            (60, "1 minute"),
+            (3 * 3600 + 1800, "3 hours"),
+            (47 * 3600, "1 day"),
+            (48 * 3600, "2 days"),
+        ] {
+            assert_eq!(duration(seconds), words);
+        }
+    }
+
     #[test]
     fn verdicts() {
-        let same = (false, String::new());
-        assert_eq!(read_verdict("SAME", false), Ok(same.clone()));
-        assert_eq!(read_verdict("`UNCHANGED`", false).map(|v| v.0), Ok(false));
-        assert_eq!(
-            read_verdict("CHANGED: now 91%", false),
-            Ok((true, "now 91%".to_owned()))
-        );
+        let changed = |text: &str, health| {
+            Ok(Verdict::Changed {
+                text: text.to_owned(),
+                health,
+            })
+        };
+        for same in ["SAME", "`UNCHANGED`", "SAME\nStill 40%"] {
+            assert_eq!(read_verdict(same, false), Ok(Verdict::Same));
+        }
+        for (answer, text, health) in [
+            ("CHANGED: now 91%", "now 91%", None),
+            ("**CHANGED PROBLEM**\n91%", "91%", Some(Health::Problem)),
+            ("CHANGED\nPROBLEM\n91%", "91%", Some(Health::Problem)),
+            ("CHANGED: OK\n40%", "40%", Some(Health::Ok)),
+            ("CHANGED\nOkay again", "Okay again", None),
+        ] {
+            assert_eq!(read_verdict(answer, false), changed(text, health));
+        }
         assert!(read_verdict("CHANGED", false).is_err());
+        assert!(read_verdict("CHANGED OK", false).is_err());
         assert!(read_verdict("Changed files are fine", false).is_err());
+        assert!(read_verdict("OK\nall fine", false).is_err());
         assert!(read_verdict("", true).is_err());
         for first in [true, false] {
             assert_eq!(
@@ -573,10 +873,14 @@ mod tests {
                 Err("the check was not possible: curl is not allowed".to_owned())
             );
         }
-        assert_eq!(
-            read_verdict("SAME\n40%", true),
-            Ok((true, "40%".to_owned()))
-        );
-        assert_eq!(read_verdict("40%", true), Ok((true, "40%".to_owned())));
+        for (answer, text, health) in [
+            ("SAME\n40%", "40%", None),
+            ("40%", "40%", None),
+            ("-5 degrees", "-5 degrees", None),
+            ("PROBLEM\n95%", "95%", Some(Health::Problem)),
+            ("CHANGED OK\n40%", "40%", Some(Health::Ok)),
+        ] {
+            assert_eq!(read_verdict(answer, true), changed(text, health));
+        }
     }
 }

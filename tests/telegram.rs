@@ -200,6 +200,28 @@ fn investigation(body: &str, world: &Mutex<World>) -> Value {
 fn watch_check(body: &str, world: &Mutex<World>) -> Value {
     let mut world = world.lock().expect("lock");
     world.checks += 1;
+    // This one looks at a file first, and tells what it says.
+    if let Some((_, path)) = body.split_once("does this file say up: ") {
+        let request: Value = serde_json::from_str(body).expect("json");
+        let last = request["messages"].as_array().and_then(|all| all.last());
+        let last = last.expect("a message");
+        let message = if last["role"] == "tool" {
+            let up = last["content"].as_str().is_some_and(|text| text == "up");
+            let answer = match (up, body.contains("last told:\\nThe file says up")) {
+                (true, true) => "SAME",
+                (true, false) => "CHANGED OK\nThe file says up",
+                (false, _) => "CHANGED PROBLEM\nThe file says down",
+            };
+            json!({"role": "assistant", "content": answer})
+        } else {
+            let path = path.split("\\n").next().expect("a path");
+            json!({"role": "assistant", "content": null, "tool_calls": [{
+                "id": "c1", "type": "function",
+                "function": {"name": "read_file", "arguments": json!({"path": path}).to_string()},
+            }]})
+        };
+        return json!({"choices": [{"message": message}]});
+    }
     let answer = if body.contains(&format!("last told:\\n{}", world.site)) {
         "SAME".to_owned()
     } else {
@@ -511,6 +533,86 @@ fn a_watch_runs_five_times_and_messages_only_on_the_one_change() {
         assert!(world.sent[0].1.contains("1. is the site up? (every 1h)"));
         assert!(world.sent[1].1.contains("Watch 1 removed."));
     });
+
+    drop(daemon);
+    drop(database);
+    std::fs::remove_dir_all(&data_dir).expect("clean up");
+}
+
+#[test]
+fn an_unchanged_check_does_not_ask_the_model_but_the_first_of_a_day_does() {
+    let data_dir = temp_data_dir("unchanged");
+    let site = data_dir.join("site");
+    std::fs::create_dir_all(&site).expect("create");
+    let file = site.join("status");
+    std::fs::write(&file, "up").expect("write");
+    std::fs::write(
+        data_dir.join("safe-folders.txt"),
+        site.display().to_string(),
+    )
+    .expect("write");
+    let fake = Fake::start();
+    // Forward slashes, so the path needs no escaping.
+    let path = file.display().to_string().replace('\\', "/");
+    fake.message(
+        1,
+        OWNER,
+        &format!("/watch every 1h does this file say up: {path}"),
+    );
+    let daemon = fake.daemon(&data_dir);
+    fake.wait_for("how it is now", |world| {
+        let first = |(_, body): &(String, String)| body.contains("This is how it is");
+        world.sent.iter().any(first)
+    });
+    fake.change(|world| world.sent.clear());
+
+    let database = rusqlite::Connection::open(data_dir.join("wren.db")).expect("database");
+    database.busy_timeout(PATIENCE).expect("timeout");
+    let done = || {
+        let count = "SELECT count(*) FROM jobs WHERE status = 'done'";
+        database
+            .query_row(count, [], |row| row.get::<_, u32>(0))
+            .expect("count")
+    };
+    // Runs one check, and returns how many model calls it took.
+    let check = |also: &str| {
+        fake.change(|world| world.checks = 0);
+        let before = done();
+        database
+            .execute_batch(&format!(
+                "UPDATE watches SET checked_minute = checked_minute - 60{also}"
+            ))
+            .expect("update");
+        let deadline = Instant::now() + PATIENCE;
+        while done() == before {
+            assert!(Instant::now() < deadline, "the check did not finish");
+            thread::sleep(Duration::from_millis(50));
+        }
+        fake.world.lock().expect("lock").checks
+    };
+    let said = |text: &'static str| {
+        move |world: &World| world.sent.iter().any(|(_, body)| body.contains(text))
+    };
+
+    for _ in 0..3 {
+        assert_eq!(check(""), 0, "asked although nothing changed");
+    }
+    let yesterday = ", looked_day = date(looked_day, '-1 day')";
+    assert_eq!(check(yesterday), 2, "a new day is judged again");
+    assert_eq!(check(""), 0);
+    fake.change(|world| assert!(world.sent.is_empty(), "{:?}", world.sent));
+
+    std::fs::write(&file, "down").expect("write");
+    assert_eq!(check(""), 2, "missed the change");
+    fake.wait_for("the problem", said("The file says down"));
+    // A reminder needs no model either.
+    let day_later = ", problem_since = problem_since - 86400, reminded_at = reminded_at - 86400";
+    assert_eq!(check(day_later), 0);
+    fake.wait_for("the reminder", said("Still a problem after 1 day"));
+    std::fs::write(&file, "up").expect("write");
+    assert_eq!(check(""), 2);
+    fake.wait_for("the recovery", said("Recovered after 1 day"));
+    fake.change(|world| assert_eq!(world.sent.len(), 3, "{:?}", world.sent));
 
     drop(daemon);
     drop(database);

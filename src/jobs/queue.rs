@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 /// What changed after phase 2, in order. `PRAGMA user_version` counts how
 /// many of them a database already has.
-const UPGRADES: [&str; 9] = [
+const UPGRADES: [&str; 10] = [
     // Jobs that came in as a Telegram message.
     "ALTER TABLE jobs ADD COLUMN message_id INTEGER;
      ALTER TABLE jobs ADD COLUMN delivered_at INTEGER;",
@@ -101,6 +101,12 @@ const UPGRADES: [&str; 9] = [
          text TEXT    NOT NULL,
          sent INTEGER NOT NULL DEFAULT 0
      );",
+    // Watches: since when there is a problem and when the owner last heard of
+    // it, and what the model last looked at, with the local day it did.
+    "ALTER TABLE watches ADD COLUMN problem_since INTEGER;
+     ALTER TABLE watches ADD COLUMN reminded_at INTEGER;
+     ALTER TABLE watches ADD COLUMN looks TEXT;
+     ALTER TABLE watches ADD COLUMN looked_day TEXT;",
 ];
 
 /// How much of a chat the model gets to see again.
@@ -678,6 +684,7 @@ pub mod tests {
             turns: 2,
             cost_usd: 0.01,
             stopped: None,
+            looks: Vec::new(),
         }
     }
 

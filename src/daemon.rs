@@ -256,6 +256,14 @@ fn run_job(queue: &Queue, agent: &Agent, data_dir: &Path, job: &Job) -> Result<O
         }
     };
     let result = question(queue, data_dir, job).and_then(|question| {
+        // A check that a restart cut off goes on with the model instead.
+        if let Some(watch_id) = job.watch_id
+            && worker::load_progress(data_dir, job.id).is_none()
+            && agent.still_the_same(job, &watches::looks_of_today(queue, watch_id)?)
+        {
+            log("everything looks as it did, so the model was not asked");
+            return Ok(watches::unchanged());
+        }
         let earlier = queue.earlier_in_chat(job.id)?;
         let purse = Purse {
             closed: &|| closed(queue),
