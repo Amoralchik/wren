@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use crate::jobs::queue::{DONE, FAILED, Job, Kind, Queue};
 use crate::jobs::worker;
-use crate::{backup, daemon, memory, review, skills, spending, suggestions, ui, watches};
+use crate::{
+    backup, daemon, memory, notices, review, skills, spending, suggestions, ui, update, watches,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const POLL_WAIT: Duration = Duration::from_millis(500);
@@ -48,6 +50,7 @@ Commands:
   spending            Show what the model calls cost, and the limits
   backup              Make a backup now. She also makes one every day
   restore [name]      List the backups, or go back to one. Stop her first
+  update              Get the newest version and restart her, on the server
   daemon              Run the worker that does the jobs, and the Telegram bot
 
 Options:
@@ -93,6 +96,10 @@ enum Command {
     Spending,
     Backup,
     Restore(Option<String>),
+    /// Whether the owner asked for it in the chat.
+    Update(bool),
+    /// Not in the help: an update reports with it.
+    Tell(String),
     /// Whether it ends together with the window that started it.
     Daemon(bool),
     Version,
@@ -146,6 +153,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Command {
         Some("spending") => Command::Spending,
         Some("backup") => Command::Backup,
         Some("restore") => Command::Restore(args.next()),
+        Some("update" | "--update") => {
+            Command::Update(args.next().as_deref() == Some(update::FROM_CHAT))
+        }
+        Some("tell") => Command::Tell(args.collect::<Vec<_>>().join(" ")),
         Some("daemon") => {
             Command::Daemon(args.next().as_deref() == Some(daemon::UNTIL_STDIN_CLOSES))
         }
@@ -191,6 +202,18 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
         Command::Spending => show_spending(),
         Command::Backup => make_backup(),
         Command::Restore(name) => restore(name.as_deref()),
+        Command::Update(from_chat) => if from_chat {
+            update::run_from_chat()
+        } else {
+            update::run()
+        }
+        .map(|news| {
+            println!("{news}");
+            ExitCode::SUCCESS
+        }),
+        Command::Tell(text) => open_queue()
+            .and_then(|queue| notices::tell(&queue, &text))
+            .map(|()| ExitCode::SUCCESS),
         Command::Daemon(with_window) => {
             if with_window {
                 daemon::stop_with_window();
@@ -547,6 +570,16 @@ mod tests {
     #[test]
     fn ui_command() {
         assert_eq!(parse_strs(&["ui"]), Command::Ui);
+    }
+
+    #[test]
+    fn update_command() {
+        assert_eq!(parse_strs(&["update"]), Command::Update(false));
+        assert_eq!(parse_strs(&["--update"]), Command::Update(false));
+        assert_eq!(
+            parse_strs(&["update", crate::update::FROM_CHAT]),
+            Command::Update(true)
+        );
     }
 
     #[test]

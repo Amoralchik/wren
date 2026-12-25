@@ -761,6 +761,27 @@ fn wren(data_dir: &PathBuf, arguments: &[&str]) -> (bool, String) {
 }
 
 #[test]
+fn an_update_needs_setting_up_and_its_result_reaches_the_owner() {
+    let data_dir = temp_data_dir("update");
+    let fake = Fake::start();
+    fake.message(1, OWNER, "/update");
+    let daemon = fake.daemon(&data_dir);
+    fake.wait_for("the answer", |world| world.sent.len() == 1);
+    fake.change(|world| assert!(world.sent[0].1.contains("is not set up on the server")));
+    assert!(!data_dir.join("update-requested").exists());
+
+    // As the update does it. The same result twice is news twice.
+    for count in 2..=3 {
+        assert!(wren(&data_dir, &["tell", "Already up to date."]).0);
+        fake.wait_for("the result", |world| world.sent.len() == count);
+    }
+    fake.change(|world| assert!(world.sent[2].1.contains("Already up to date.")));
+
+    drop(daemon);
+    std::fs::remove_dir_all(&data_dir).expect("clean up");
+}
+
+#[test]
 fn a_backup_brings_back_what_she_knew() {
     let data_dir = temp_data_dir("backup");
     let fake = Fake::start();

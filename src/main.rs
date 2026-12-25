@@ -17,6 +17,7 @@ mod skills;
 mod spending;
 mod suggestions;
 mod ui;
+mod update;
 mod watches;
 
 use std::path::{Path, PathBuf};
