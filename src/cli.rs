@@ -316,7 +316,7 @@ fn skill_show(name: &str) -> Result<ExitCode, String> {
 }
 
 fn skill_remove(name: &str) -> Result<ExitCode, String> {
-    if !suggestions::remove_skill(&open_queue()?, &crate::data_dir(), name)? {
+    if !suggestions::remove_skill(&crate::data_dir(), name)? {
         return Err(format!("there is no skill '{name}'"));
     }
     println!("skill '{name}' removed");

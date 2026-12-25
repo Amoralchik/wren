@@ -14,7 +14,7 @@ use crate::agent::agent_loop::{Outcome, Progress, Purse};
 use crate::backup;
 use crate::channel::telegram::Telegram;
 use crate::heartbeat::Heartbeat;
-use crate::jobs::queue::{Job, Kind, Queue};
+use crate::jobs::queue::{Job, Kind, Queue, is_busy};
 use crate::jobs::worker;
 use crate::memory;
 use crate::notices;
@@ -74,18 +74,32 @@ pub fn run(data_dir: &Path) -> Result<Infallible, String> {
     spawn(data_dir, move |queue, data_dir| {
         look_back(queue, &reflecting, data_dir)
     })?;
-    work(Kind::Ask, &queue, &agent, data_dir)
+    keep_going(|| work(Kind::Ask, &queue, &agent, data_dir))
+}
+
+/// Runs a loop again when it ended only because the database was busy for a
+/// long time. That is no reason to cut off the work of every other lane.
+fn keep_going(run: impl Fn() -> Result<Infallible, String>) -> Result<Infallible, String> {
+    loop {
+        match run() {
+            Err(error) if is_busy(&error) => {
+                eprintln!("wren: {error}; trying again");
+                thread::sleep(IDLE_WAIT);
+            }
+            ended => return ended,
+        }
+    }
 }
 
 /// Runs a loop on its own thread, with its own database connection.
 fn spawn(
     data_dir: &Path,
-    run: impl FnOnce(&Queue, &Path) -> Result<Infallible, String> + Send + 'static,
+    run: impl Fn(&Queue, &Path) -> Result<Infallible, String> + Send + 'static,
 ) -> Result<(), String> {
     let queue = Queue::open(&crate::database_path(data_dir))?;
     let data_dir = data_dir.to_owned();
     thread::spawn(move || {
-        let Err(error) = run(&queue, &data_dir);
+        let Err(error) = keep_going(|| run(&queue, &data_dir));
         // Without this part she is only half there, so start over as a whole.
         eprintln!("wren: {error}");
         std::process::exit(1);
@@ -128,18 +142,25 @@ fn look_after(
 /// keep a long investigation from holding up quick questions.
 fn work(kind: Kind, queue: &Queue, agent: &Agent, data_dir: &Path) -> Result<Infallible, String> {
     loop {
-        // Nobody waits for a check, so it can wait for new money. The owner
-        // hears at once why a question or a task cannot run.
-        if kind == Kind::Watch && spending::paused(queue)? {
+        let Some(job) = claim(kind, queue)? else {
             thread::sleep(IDLE_WAIT);
             continue;
+        };
+        let succeeded = worker::run(queue, &job, &|job| run_job(queue, agent, data_dir, job))?;
+        // Only now that the result is stored.
+        if succeeded {
+            worker::drop_progress(data_dir, job.id);
         }
-        match worker::run_one(queue, kind, &|job| run_job(queue, agent, data_dir, job))? {
-            // Only now that the result is stored.
-            Some((id, true)) => worker::drop_progress(data_dir, id),
-            Some((_, false)) => {}
-            None => thread::sleep(IDLE_WAIT),
-        }
+    }
+}
+
+/// Nobody waits for a check or a scheduled review, so they can wait for new
+/// money. The owner hears at once why anything they asked for cannot run.
+fn claim(kind: Kind, queue: &Queue) -> Result<Option<Job>, String> {
+    if matches!(kind, Kind::Watch | Kind::Review) && spending::paused(queue)? {
+        queue.claim_asked_for(kind)
+    } else {
+        queue.claim_next(kind)
     }
 }
 

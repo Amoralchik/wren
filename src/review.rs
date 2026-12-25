@@ -53,7 +53,12 @@ pub fn tick(queue: &Queue, data_dir: &Path, schedule: &Schedule, now: i64) -> Re
         )
         .map_err(db)?;
     if !busy && !recent_jobs(queue, data_dir)?.is_empty() {
-        queue.enqueue(REQUEST, Kind::Review)?;
+        checking
+            .execute(
+                "INSERT INTO jobs (request, kind, scheduled) VALUES (?1, ?2, 1)",
+                params![REQUEST, Kind::Review.as_str()],
+            )
+            .map_err(db)?;
     }
     checking.commit().map_err(db)
 }
@@ -94,7 +99,7 @@ pub fn question(queue: &Queue, data_dir: &Path, job: &Job) -> Result<String, Str
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_SCHEDULE, parse_schedule, question, tick};
+    use super::{DEFAULT_SCHEDULE, REQUEST, parse_schedule, question, tick};
     use crate::jobs::queue::Kind;
     use crate::jobs::queue::tests::{memory_queue, outcome};
     use crate::memory::journal;
@@ -148,7 +153,26 @@ mod tests {
         let undelivered = queue.undelivered().expect("list");
         assert_eq!(undelivered.len(), 1);
         assert_eq!(undelivered[0].1, None);
-        assert!(claimed(60).is_some());
+
+        // While the money is used up, only a review the owner asked for runs,
+        // to tell them so. The other one waits.
+        now += 60;
+        tick(&queue, &dir, &schedule, now).expect("ticks");
+        assert_eq!(queue.claim_asked_for(Kind::Review), Ok(None));
+        let asked = queue.enqueue("the backups", Kind::Review).expect("enqueue");
+        let claimed = queue.claim_asked_for(Kind::Review).expect("claim");
+        assert_eq!(claimed.map(|job| job.id), Some(asked));
+        let waited = queue.claim_next(Kind::Review).expect("claim").expect("it");
+        assert_eq!(waited.request, REQUEST);
+        // Tried again by the owner, who now waits for it.
+        queue.fail(waited.id, "no key").expect("fail");
+        assert_eq!(queue.retry(waited.id), Ok(true));
+        assert!(
+            queue
+                .claim_asked_for(Kind::Review)
+                .expect("claim")
+                .is_some()
+        );
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 }

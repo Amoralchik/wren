@@ -242,9 +242,28 @@ pub fn check(values: &BTreeMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
-/// Replaces the settings file, readable by its owner only.
+/// The lines of a settings file for names that are not in `FIELDS`, which the
+/// owner put there by hand.
+fn unknown_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| {
+            let name = line.trim().split_once('=').map(|(name, _)| name.trim());
+            name.is_some_and(|name| {
+                !name.starts_with('#') && FIELDS.iter().all(|field| field.name != name)
+            })
+        })
+        .collect()
+}
+
+/// Replaces the settings file, readable by its owner only. Lines with settings
+/// that `wren ui` does not know stay as they are.
 pub fn save(path: &Path, values: &BTreeMap<String, String>) -> Result<(), String> {
     let failed = |error: std::io::Error| format!("could not write '{}': {error}", path.display());
+
+    let old = match std::fs::read_to_string(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(failed(error)),
+        old => old.unwrap_or_default(),
+    };
 
     // Written beside the real file first, so a crash cannot leave half of it.
     // It keeps the .env ending, which `read_file` refuses to open.
@@ -259,6 +278,9 @@ pub fn save(path: &Path, values: &BTreeMap<String, String>) -> Result<(), String
     writeln!(file, "# Written by `wren ui`. Holds secrets.").map_err(failed)?;
     for (name, value) in values {
         writeln!(file, "{name}={value}").map_err(failed)?;
+    }
+    for line in unknown_lines(&old) {
+        writeln!(file, "{line}").map_err(failed)?;
     }
     file.sync_all().map_err(failed)?;
     drop(file);
@@ -305,6 +327,23 @@ mod tests {
                 .permissions()
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn settings_added_by_hand_survive_saving() {
+        let dir = std::env::temp_dir().join(format!("wren-by-hand-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create");
+        let path = dir.join("wren.env");
+        let by_hand = "WREN_TELEGRAM_API_BASE = \"http://x\"";
+        let text = format!("# mine\nWREN_MODEL=old\n#OFF=1\n{by_hand}\n");
+        std::fs::write(&path, text).expect("write");
+        for model in ["m", "n"] {
+            save(&path, &values(&[("WREN_MODEL", model)])).expect("save");
+            let text = std::fs::read_to_string(&path).expect("read");
+            assert_eq!(text.matches(by_hand).count(), 1, "{text}");
+            assert_eq!(load(&path)["WREN_MODEL"], model);
         }
         std::fs::remove_dir_all(&dir).expect("clean up");
     }

@@ -15,6 +15,7 @@ use std::time::Duration;
 /// Where the deploy guide puts everything.
 const PROGRAM: &str = "/usr/local/bin/wren";
 const PREVIOUS: &str = "/usr/local/bin/wren.previous";
+const DATA_FOLDER: &str = "/var/lib/wren";
 const DATA_DIR: &str = "WREN_DATA_DIR=/var/lib/wren";
 /// `docs/wren-update.path` waits for this file in her data folder.
 const REQUEST: &str = "update-requested";
@@ -78,6 +79,13 @@ pub fn request(data_dir: &Path) -> String {
                 shows how, and it has to be done only once."
             .to_owned();
     }
+    if !is_watched(data_dir) {
+        return format!(
+            "Updating from the chat works only when my data is in {DATA_FOLDER}, and it is in {}. \
+             Update by hand, as at the end of section 10 of docs/DEPLOY.md.",
+            data_dir.display()
+        );
+    }
     match std::fs::write(data_dir.join(REQUEST), "") {
         Ok(()) => "Looking for a new version. Building one takes a few minutes, and I restart at \
                    the end. I tell you how it went."
@@ -86,12 +94,19 @@ pub fn request(data_dir: &Path) -> String {
     }
 }
 
+/// Whether systemd would see a request in this data folder. In any other one
+/// the file would only lie there.
+fn is_watched(data_dir: &Path) -> bool {
+    let watched = Path::new(DATA_FOLDER);
+    let same = |a: &Path, b: &Path| Some(a.canonicalize().ok()? == b.canonicalize().ok()?);
+    data_dir == watched || same(data_dir, watched) == Some(true)
+}
+
 /// The update that `request` asked for. The owner gets the result in the
 /// chat, from whichever version runs by then.
 pub fn run_from_chat() -> Result<String, String> {
-    let folder = DATA_DIR.trim_start_matches("WREN_DATA_DIR=");
     // First, or systemd would start this again and again.
-    std::fs::remove_file(Path::new(folder).join(REQUEST))
+    std::fs::remove_file(Path::new(DATA_FOLDER).join(REQUEST))
         .map_err(|error| format!("could not take the request: {error}"))?;
     let result = run();
     let news = match &result {
@@ -241,7 +256,9 @@ fn steady(host: &dyn Host) -> bool {
 mod tests {
     use std::cell::{Cell, RefCell};
 
-    use super::{Host, update};
+    use std::path::Path;
+
+    use super::{DATA_DIR, DATA_FOLDER, Host, is_watched, update};
 
     #[allow(clippy::struct_excessive_bools)]
     #[derive(Default)]
@@ -305,6 +322,14 @@ mod tests {
             let shown = self.shown.borrow();
             shown.iter().filter(|c| c.contains("sudo")).count()
         }
+    }
+
+    #[test]
+    fn only_the_folder_of_the_guide_is_watched_for_requests() {
+        assert!(DATA_DIR.ends_with(&format!("={DATA_FOLDER}")));
+        assert!(is_watched(Path::new("/var/lib/wren/")));
+        assert!(!is_watched(&std::env::temp_dir()));
+        assert!(!is_watched(Path::new("data")));
     }
 
     #[test]

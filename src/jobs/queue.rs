@@ -4,10 +4,13 @@
 //! `running` when the daemon starts was cut off by a restart, so it goes back
 //! to `queued`, up to `MAX_ATTEMPTS` times.
 
-use std::path::Path;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
 
 use crate::agent::agent_loop::Outcome;
 use crate::review;
@@ -38,7 +41,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 /// What changed after phase 2, in order. `PRAGMA user_version` counts how
 /// many of them a database already has.
-const UPGRADES: [&str; 10] = [
+const UPGRADES: [&str; 11] = [
     // Jobs that came in as a Telegram message.
     "ALTER TABLE jobs ADD COLUMN message_id INTEGER;
      ALTER TABLE jobs ADD COLUMN delivered_at INTEGER;",
@@ -107,6 +110,8 @@ const UPGRADES: [&str; 10] = [
      ALTER TABLE watches ADD COLUMN reminded_at INTEGER;
      ALTER TABLE watches ADD COLUMN looks TEXT;
      ALTER TABLE watches ADD COLUMN looked_day TEXT;",
+    // Reviews that nobody asked for, which can wait for new money.
+    "ALTER TABLE jobs ADD COLUMN scheduled INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// How much of a chat the model gets to see again.
@@ -258,21 +263,84 @@ pub struct Chat {
 
 pub struct Queue {
     pub(crate) conn: Connection,
+    /// Shows a restore that the database is in use, see `lock_alone`.
+    _in_use: Option<File>,
+}
+
+fn lock_file(database: &Path) -> Result<(File, PathBuf), String> {
+    let path = database.with_extension("lock");
+    // Opened for reading first: when root made it, her own user cannot write
+    // to it, and does not have to.
+    let file = File::open(&path)
+        .or_else(|_| File::create(&path))
+        .map_err(|error| format!("could not open '{}': {error}", path.display()))?;
+    Ok((file, path))
+}
+
+/// Makes sure nothing has the database open, and keeps it that way until the
+/// lock is dropped. Whoever has it open would go on with the old file after a
+/// restore, and what they write would be lost.
+pub fn lock_alone(database: &Path) -> Result<File, String> {
+    let (file, path) = lock_file(database)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            Err("something still uses her database, such as `wren ui` or `wren ask`".to_owned())
+        }
+        Err(TryLockError::Error(error)) => {
+            Err(format!("could not lock '{}': {error}", path.display()))
+        }
+    }
+}
+
+/// Creates a folder that only its owner can look into. One that is there
+/// keeps its permissions.
+fn create_private_folder(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+/// Creates an empty file for a database, which only its owner can read, unless
+/// there is one. `SQLite` gives the files beside it the same permissions.
+pub fn create_private_file(path: &Path) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
 }
 
 impl Queue {
     /// Opens the database, creating the file, its folder and the table if needed.
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder)
+            create_private_folder(folder)
                 .map_err(|error| format!("could not create '{}': {error}", folder.display()))?;
         }
+        let (in_use, lock_path) = lock_file(path)?;
+        match in_use.try_lock_shared() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err("a backup is being restored. Try again in a moment".to_owned());
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(format!("could not lock '{}': {error}", lock_path.display()));
+            }
+        }
+        create_private_file(path)
+            .map_err(|error| format!("could not create '{}': {error}", path.display()))?;
         let conn = Connection::open(path)
             .map_err(|error| format!("could not open '{}': {error}", path.display()))?;
-        Self::set_up(conn)
+        Self::set_up(conn, Some(in_use))
     }
 
-    fn set_up(mut conn: Connection) -> Result<Self, String> {
+    fn set_up(mut conn: Connection, in_use: Option<File>) -> Result<Self, String> {
         // The CLI and the daemon share the file, so wait for each other
         // instead of failing, and let readers work while the daemon writes.
         conn.busy_timeout(Duration::from_secs(5)).map_err(db)?;
@@ -293,7 +361,10 @@ impl Queue {
                 .map_err(db)?;
             upgrade.commit().map_err(db)?;
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            _in_use: in_use,
+        })
     }
 
     /// Starts several steps that count as one. It takes the lock for writing
@@ -493,45 +564,51 @@ impl Queue {
 
     /// Takes the oldest queued job of this kind and marks it running.
     pub fn claim_next(&self, kind: Kind) -> Result<Option<Job>, String> {
-        let id: Option<i64> = self
-            .conn
+        self.claim(kind, false)
+    }
+
+    /// The same, but only a job that the owner waits for: no watch check, and
+    /// no scheduled review.
+    pub fn claim_asked_for(&self, kind: Kind) -> Result<Option<Job>, String> {
+        self.claim(kind, true)
+    }
+
+    fn claim(&self, kind: Kind, asked_for: bool) -> Result<Option<Job>, String> {
+        self.conn
             .query_row(
-                "UPDATE jobs
-                 SET status = 'running', started_at = unixepoch(), attempts = attempts + 1
-                 WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND kind = ?1
-                             ORDER BY id LIMIT 1)
-                 RETURNING id",
-                params![kind.as_str()],
-                |row| row.get(0),
+                &format!(
+                    "UPDATE jobs
+                     SET status = 'running', started_at = unixepoch(), attempts = attempts + 1
+                     WHERE id = (SELECT id FROM jobs
+                                 WHERE status = 'queued' AND kind = ?1
+                                   AND NOT (?2 AND (watch_id IS NOT NULL OR scheduled))
+                                 ORDER BY id LIMIT 1)
+                     RETURNING {COLUMNS}"
+                ),
+                params![kind.as_str(), asked_for],
+                Job::from_row,
             )
             .optional()
-            .map_err(db)?;
-        match id {
-            Some(id) => self.get(id),
-            None => Ok(None),
-        }
+            .map_err(db)
     }
 
     /// The oldest finished job nobody looked back on yet. Marks it at once: a
     /// missed suggestion is better than one that crashes her again and again.
     pub fn next_to_reflect(&self) -> Result<Option<Job>, String> {
-        let id: Option<i64> = self
-            .conn
+        self.conn
             .query_row(
-                "UPDATE jobs SET reflected = 1
-                 WHERE id = (SELECT id FROM jobs
-                             WHERE reflected = 0 AND status = 'done' AND watch_id IS NULL
-                             ORDER BY id LIMIT 1)
-                 RETURNING id",
+                &format!(
+                    "UPDATE jobs SET reflected = 1
+                     WHERE id = (SELECT id FROM jobs
+                                 WHERE reflected = 0 AND status = 'done' AND watch_id IS NULL
+                                 ORDER BY id LIMIT 1)
+                     RETURNING {COLUMNS}"
+                ),
                 [],
-                |row| row.get(0),
+                Job::from_row,
             )
             .optional()
-            .map_err(db)?;
-        match id {
-            Some(id) => self.get(id),
-            None => Ok(None),
-        }
+            .map_err(db)
     }
 
     /// Records how far a running job is. Getting further than before clears
@@ -548,14 +625,15 @@ impl Queue {
     }
 
     /// Puts a failed job back in the queue, to go on where it stopped.
-    /// Returns false when there is no such failed job.
+    /// The owner asked for it, so it is not a scheduled one any more. Returns
+    /// false when there is no such failed job.
     pub fn retry(&self, id: i64) -> Result<bool, String> {
         let changed = self
             .conn
             .execute(
                 "UPDATE jobs
                  SET status = 'queued', note = NULL, attempts = 0, finished_at = NULL,
-                     delivered_at = NULL
+                     delivered_at = NULL, scheduled = 0
                  WHERE id = ?1 AND status = 'failed'",
                 params![id],
             )
@@ -661,9 +739,20 @@ fn schema_version(conn: &Connection) -> Result<usize, String> {
     Ok(version as usize)
 }
 
+const BUSY: &str = "the job database is busy";
+
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn db(error: rusqlite::Error) -> String {
-    format!("job database error: {error}")
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => format!("{BUSY}: {error}"),
+        _ => format!("job database error: {error}"),
+    }
+}
+
+/// Whether someone else was writing for so long that a step gave up. Nothing
+/// is broken then, and the step can be tried again.
+pub fn is_busy(error: &str) -> bool {
+    error.contains(BUSY)
 }
 
 #[cfg(test)]
@@ -675,7 +764,7 @@ pub mod tests {
 
     pub fn memory_queue() -> Queue {
         let conn = Connection::open_in_memory().expect("in-memory database");
-        Queue::set_up(conn).expect("schema")
+        Queue::set_up(conn, None).expect("schema")
     }
 
     pub fn outcome(answer: &str) -> Outcome {
@@ -970,7 +1059,7 @@ pub mod tests {
         )
         .expect("paid job");
 
-        let queue = Queue::set_up(conn).expect("upgrade");
+        let queue = Queue::set_up(conn, None).expect("upgrade");
         assert_eq!(queue.get(1).expect("get").expect("job").request, "old");
         let spent: (String, i64, f64) = queue
             .conn
@@ -986,7 +1075,27 @@ pub mod tests {
                 .is_some()
         );
 
-        Queue::set_up(queue.conn).expect("a second upgrade does nothing");
+        Queue::set_up(queue.conn, None).expect("a second upgrade does nothing");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_she_creates_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("wren-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = crate::database_path(&root);
+        let queue = Queue::open(&path).expect("open");
+        queue.enqueue("private", Kind::Ask).expect("enqueue");
+        let mode = |path: &std::path::Path| {
+            let metadata = std::fs::metadata(path).expect("metadata");
+            metadata.permissions().mode() & 0o777
+        };
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&root.join("wren.db-wal")), 0o600);
+        drop(queue);
+        std::fs::remove_dir_all(&root).expect("clean up");
     }
 
     #[test]
