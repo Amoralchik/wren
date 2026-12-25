@@ -17,6 +17,18 @@ pub fn tell_once(queue: &Queue, key: &str, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Tells the owner, even when the same was told before.
+pub fn tell(queue: &Queue, text: &str) -> Result<(), String> {
+    queue
+        .conn
+        .execute(
+            "INSERT INTO notices (key, text) VALUES ('told ' || hex(randomblob(8)), ?1)",
+            params![text],
+        )
+        .map_err(db)?;
+    Ok(())
+}
+
 /// What was not sent yet, oldest first, as key and text.
 pub fn unsent(queue: &Queue) -> Result<Vec<(String, String)>, String> {
     let mut statement = queue

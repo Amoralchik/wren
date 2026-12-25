@@ -1,0 +1,11 @@
+# /etc/systemd/system/wren-update.path - see docs/DEPLOY.md
+# Lets the owner update Wren with /update in the chat. She can only ask: this
+# starts wren-update.service, which takes nothing else from her.
+[Unit]
+Description=Wait for the owner to ask for an update of Wren
+
+[Path]
+PathExists=/var/lib/wren/update-requested
+
+[Install]
+WantedBy=multi-user.target

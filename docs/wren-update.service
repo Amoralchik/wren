@@ -1,0 +1,11 @@
+# /etc/systemd/system/wren-update.service - see docs/DEPLOY.md
+# Started by wren-update.path. Runs as root, but fetches and builds as the
+# user who owns the checkout.
+[Unit]
+Description=Update Wren
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wren update --from-chat

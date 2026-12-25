@@ -21,6 +21,7 @@ use crate::settings;
 use crate::skills;
 use crate::spending::{self, Limits};
 use crate::suggestions;
+use crate::update;
 use crate::watches;
 
 const DEFAULT_API_BASE: &str = "https://api.telegram.org";
@@ -52,6 +53,7 @@ const HELP: &str = "Send me a question about the server and I will look into it 
     /skills - tasks I have saved steps for. /skill <name> shows them\n\
     /status - the latest jobs\n\
     /spending - what I cost, and the limits\n\
+    /update - get my newest version\n\
     /help - this message";
 
 pub struct Telegram {
@@ -132,6 +134,7 @@ enum Action<'a> {
     Help,
     Status,
     Spending,
+    Update,
     Memory,
     Skills,
     Skill(&'a str),
@@ -157,6 +160,7 @@ fn action(owner_id: i64, message: &Incoming) -> Action<'_> {
         Some("/start" | "/help") => Action::Help,
         Some("/status") => Action::Status,
         Some("/spending") => Action::Spending,
+        Some("/update") => Action::Update,
         Some("/watches") => Action::Watches,
         Some("/memory") => Action::Memory,
         Some("/skills" | "/skill") => Action::Skills,
@@ -283,6 +287,8 @@ impl Telegram {
             Action::Spending => Limits::from_settings()
                 .and_then(|limits| spending::overview(queue, limits))
                 .unwrap_or_else(|error| error),
+            // Sent again after a restart, this only finds nothing new.
+            Action::Update => update::request(&self.data_dir),
             Action::Status => status(&queue.list(STATUS_JOBS)?),
             Action::Job(kind, request) => {
                 match queue.enqueue_message(request, message.message_id, kind)? {
@@ -678,6 +684,7 @@ mod tests {
             (Some("/help"), Action::Help),
             (Some("/status"), Action::Status),
             (Some("/watches"), Action::Watches),
+            (Some("/update"), Action::Update),
             (Some("/memory"), Action::Memory),
             (Some("/skills"), Action::Skills),
             (Some("/skill check-disk"), Action::Skill("check-disk")),

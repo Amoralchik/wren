@@ -164,3 +164,34 @@ systemd starts her again after a crash. But she cannot tell you when the whole s
 3. Try it: stop her for 20 minutes and see that the message arrives.
 
 She opens that address every 5 minutes while her database and Telegram work. The service sees your server's IP address and the times, nothing else.
+
+## 10. Update her
+
+Send her `/update` in the chat, or run this on the server. It asks for your password when it needs it:
+
+```bash
+wren update
+```
+
+`/update` has to be set up once, in the checkout:
+
+```bash
+sudo install -m 644 docs/wren-update.path docs/wren-update.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now wren-update.path
+```
+
+She gets no extra rights from this. She can only ask for an update, and a separate service installs the newest `main` of the repository your checkout came from. Whoever can push to that repository decides what runs on your server, so use one you trust. To turn it off, run `sudo systemctl disable --now wren-update.path`.
+
+An update gets the newest version from GitHub and builds it, which takes a few minutes. Then it makes a backup, installs the new version and restarts her. If she does not stay up, the old version comes back by itself. It is kept as `/usr/local/bin/wren.previous`.
+
+It needs the checkout from step 2 in the same place, on the branch `main` and without changes of your own. It does not touch your two lists, the settings or the service files. `journalctl -u wren-update` shows what an update from the chat did.
+
+**Is `update` an unknown argument?** Then her version is older than this command. Update by hand once, in the checkout:
+
+```bash
+git pull
+cargo build --release
+sudo install target/release/wren /usr/local/bin/wren
+sudo systemctl restart wren
+```

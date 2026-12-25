@@ -85,6 +85,7 @@ wren/
     watches/        # scheduler
     suggestions.rs  # what waits for the owner's word
     backup.rs       # daily backups, and going back to one
+    update.rs       # wren update and /update, for the owner
     heartbeat.rs    # sign of life for an outside monitor
     notices.rs      # what the owner should hear once
     spending.rs     # what model calls cost, and the limits
