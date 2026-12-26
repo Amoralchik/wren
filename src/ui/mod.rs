@@ -20,7 +20,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 
 use crate::jobs::queue::{Chat, Job, Kind as JobKind, Queue, RUNNING, after_command};
-use crate::jobs::worker;
+use crate::jobs::steps::{self, Step};
 use crate::settings::{self, FIELDS, Kind};
 use crate::spending::{self, Limits};
 use crate::suggestions::{self, Suggestion};
@@ -57,8 +57,11 @@ struct App {
     /// The open chat, or `None` for one that has no message yet.
     chat: Option<i64>,
     jobs: Vec<Job>,
-    /// The last thing the running job did, from its log.
-    activity: Option<String>,
+    /// What each running job of the chat did so far.
+    steps: BTreeMap<i64, Vec<Step>>,
+    /// How many jobs she is working on, in any chat or none.
+    running: u32,
+    opened: Instant,
     message: Input,
     /// Lines scrolled up from the newest one.
     scroll: usize,
@@ -140,7 +143,9 @@ impl App {
             chats: Vec::new(),
             chat: None,
             jobs: Vec::new(),
-            activity: None,
+            steps: BTreeMap::new(),
+            running: 0,
+            opened: Instant::now(),
             message: Input::default(),
             scroll: 0,
             watches: Vec::new(),
@@ -241,11 +246,13 @@ impl App {
             Some(chat) => self.queue.chat_jobs(chat)?,
             None => Vec::new(),
         };
-        self.activity = self
+        self.running = self.queue.running()?;
+        self.steps = self
             .jobs
             .iter()
-            .find(|job| job.status == RUNNING)
-            .and_then(|job| last_activity(&self.data_dir, job.id));
+            .filter(|job| job.status == RUNNING)
+            .map(|job| (job.id, steps::read(&self.data_dir, job.id)))
+            .collect();
         Ok(())
     }
 
@@ -564,23 +571,6 @@ fn edit(input: &mut Input, key: KeyEvent, ctrl: bool) {
     }
 }
 
-/// The latest tool call in a job's log, such as `shell df -h`.
-fn last_activity(data_dir: &Path, job_id: i64) -> Option<String> {
-    let log = std::fs::read(worker::log_path(data_dir, job_id)).ok()?;
-    let log = String::from_utf8_lossy(&log);
-    let call = log
-        .lines()
-        .rev()
-        .find_map(|line| line.split_once(' ')?.1.strip_prefix("tool "))?;
-    let (tool, arguments) = call.split_once(' ')?;
-    let arguments: BTreeMap<String, serde_json::Value> =
-        serde_json::from_str(arguments).unwrap_or_default();
-    let values: Vec<&str> = arguments.values().filter_map(|v| v.as_str()).collect();
-    // A note can be long; this is only a sign of life.
-    let values: String = values.join(" ").chars().take(100).collect();
-    Some(format!("{tool} {values}"))
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -589,7 +579,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-    use super::{App, JobKind, Screen, draw};
+    use super::{App, JobKind, Screen, State, draw};
     use crate::jobs::queue::tests::outcome;
     use crate::jobs::worker;
     use crate::memory::File;
@@ -639,15 +629,25 @@ mod tests {
         assert!(screen(&mut app, 100, 24).contains("Ctrl+R to start her"));
 
         app.queue.claim_next(JobKind::Ask).expect("claim");
-        worker::log(&dir, chat, r#"tool shell {"command":"df -h"}"#);
+        worker::log(
+            &dir,
+            chat,
+            r#"tool shell {"command":"df -h","doing":"Checking the disk"}"#,
+        );
         app.refresh();
-        assert!(screen(&mut app, 100, 24).contains("working: shell df -h"));
+        app.daemon = State::External;
+        let shown = screen(&mut app, 100, 24);
+        for part in ["● Checking the disk", "└ df -h", "working on 1 thing"] {
+            assert!(shown.contains(part), "{shown}");
+        }
 
         app.queue
-            .finish(chat, &outcome("40% full"))
+            .finish(chat, &outcome("**40%** full"))
             .expect("finish");
         app.refresh();
-        assert!(screen(&mut app, 100, 24).contains("40% full"));
+        let shown = screen(&mut app, 100, 24);
+        assert!(shown.contains("40% full"), "{shown}");
+        assert!(!shown.contains("working on"), "{shown}");
 
         // The follow-up joins the same chat; Ctrl+N opens another one.
         type_text(&mut app, "in GB?");

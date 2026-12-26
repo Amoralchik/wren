@@ -19,6 +19,10 @@ One Rust binary, one SQLite file, no agent framework, no open ports. She works w
 
 ## A look around
 
+**You can watch her work.** In Telegram and in the terminal you see each step in plain words while she takes it. In Telegram only the answer stays, with how long it took and what it cost.
+
+![The chat while she works: five steps in plain words, each with its command, and the time and cost so far](docs/screenshots/working.png)
+
 **She suggests, you approve.** After a job she may want to remember a fact or save the steps. You see every line first.
 
 ![The memory screen: a changed fact shown as a diff, and a new skill waiting for approval](docs/screenshots/memory.png)

@@ -345,8 +345,11 @@ pub fn is_running(data_dir: &Path) -> bool {
 fn start_channel(telegram: &Arc<Telegram>, data_dir: &Path) -> Result<(), String> {
     let database = crate::database_path(data_dir);
     let (incoming, outgoing) = (Queue::open(&database)?, Queue::open(&database)?);
+    let working = Queue::open(&database)?;
 
     let (receiver, sender) = (Arc::clone(telegram), Arc::clone(telegram));
+    let shower = Arc::clone(telegram);
+    thread::spawn(move || shower.show(&working));
     thread::spawn(move || receiver.receive(&incoming));
     thread::spawn(move || sender.deliver(&outgoing));
     Ok(())

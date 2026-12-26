@@ -15,11 +15,16 @@ const OWNER: i64 = 42;
 const PATIENCE: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 struct World {
     /// Offered again to every new daemon, like messages it never confirmed.
     updates: Vec<Value>,
     /// The method and body of each message Telegram accepted.
     sent: Vec<(String, String)>,
+    /// The last message ID that Telegram gave out.
+    message_id: i64,
+    /// How often she said that she is typing.
+    typed: usize,
     refused_sends: usize,
     refused_polls: usize,
     model_calls: usize,
@@ -27,6 +32,8 @@ struct World {
     /// Telegram understands her, but says no to every message.
     telegram_refuses: bool,
     model_hangs: bool,
+    /// The provider wants no more of her, as with a wrong key.
+    model_refuses: bool,
     /// Makes an investigation hang once it has this many tool results.
     hangs_after: Option<usize>,
     investigation_calls: usize,
@@ -141,6 +148,9 @@ fn serve(mut stream: &TcpStream, world: &Mutex<World>) {
     let path = request_line.split(' ').nth(1).unwrap_or_default();
     let (status, answer) = match path.strip_prefix("/bottest-token/") {
         Some(method) => telegram(method, body, world),
+        None if path == "/chat/completions" && world.lock().expect("lock").model_refuses => {
+            ("401 Unauthorized", json!({"error": {"message": "no"}}))
+        }
         None if path == "/chat/completions" => ("200 OK", model(&body, world)),
         None if path == "/ping/secret" => {
             world.lock().expect("lock").pings += 1;
@@ -195,8 +205,14 @@ fn telegram(method: &str, body: String, world: &Mutex<World>) -> (&'static str, 
         let error = json!({"ok": false, "description": "Bad Request"});
         return ("400 Bad Request", error);
     }
+    if method == "sendChatAction" {
+        world.typed += 1;
+        return ("200 OK", json!({"ok": true, "result": true}));
+    }
     world.sent.push((method.to_owned(), body));
-    ("200 OK", json!({"ok": true, "result": {}}))
+    world.message_id += 1;
+    let result = json!({"message_id": 1000 + world.message_id});
+    ("200 OK", json!({"ok": true, "result": result}))
 }
 
 /// Notes one finding per call, and reports after six of them.
@@ -459,13 +475,11 @@ fn a_message_from_the_owner_comes_back_as_a_report() {
 
     fake.wait_for("the answer", |world| answers(world) == 1);
     fake.change(|world| {
-        assert!(
-            world.sent[0].1.contains("Job 1 queued."),
-            "{:?}",
-            world.sent
-        );
-        assert_eq!(world.sent.len(), 2, "the stranger gets nothing");
-        let answer: Value = serde_json::from_str(&world.sent[1].1).expect("json");
+        assert!(world.typed > 0, "no sign that she got it");
+        assert_eq!(world.sent.len(), 1, "the stranger gets nothing");
+        let answer: Value = serde_json::from_str(&world.sent[0].1).expect("json");
+        let text = answer["text"].as_str().expect("a text");
+        assert!(!text.contains("job") && !text.contains("turns"), "{text}");
         assert_eq!(answer["chat_id"], OWNER);
         assert_eq!(answer["reply_parameters"]["message_id"], 2);
     });
@@ -474,7 +488,7 @@ fn a_message_from_the_owner_comes_back_as_a_report() {
     fake.wait_for("the file", |world| {
         world.sent.iter().any(|(method, body)| {
             method == "sendDocument"
-                && body.contains("filename=\"job-2.md\"")
+                && body.contains("filename=\"answer.md\"")
                 && body.contains(&"é".repeat(5000))
         })
     });
@@ -484,7 +498,7 @@ fn a_message_from_the_owner_comes_back_as_a_report() {
         world
             .sent
             .iter()
-            .any(|(_, body)| body.contains("1 done: how full is the disk?"))
+            .any(|(_, body)| body.contains("✓ how full is the disk?"))
     });
 
     drop(daemon);
@@ -520,7 +534,7 @@ fn follow_ups_and_replies_are_understood() {
     fake.reply(6, "so what do you see?", &alert);
     fake.wait_for(
         "the quote",
-        said("seen: I reply to this message:\\n> The site is down.\\n\\nso what do you see?"),
+        said("seen: I reply to this message:\\n&gt; The site is down.\\n\\nso what do you see?"),
     );
 
     // To the file with the first answer, which goes back to its conversation.
@@ -532,8 +546,124 @@ fn follow_ups_and_replies_are_understood() {
     fake.wait_for("the old conversation", |world| {
         world.sent.iter().any(|(_, body)| {
             body.contains("seen: how full is the disk? | 40% full | what do you see?")
-                && body.contains("> 40% full\\n\\nand here, what do you see?")
+                && body.contains("&gt; 40% full\\n\\nand here, what do you see?")
         })
+    });
+
+    drop(daemon);
+    std::fs::remove_dir_all(&data_dir).expect("clean up");
+}
+
+/// The last message of this kind with this text.
+fn last_sent(world: &World, method: &str, text: &str) -> Option<Value> {
+    let found = |(sent, body): &&(String, String)| sent == method && body.contains(text);
+    let (_, body) = world.sent.iter().rev().find(found)?;
+    serde_json::from_str(body).ok()
+}
+
+#[test]
+fn the_owner_can_watch_her_work_and_keeps_only_the_answer() {
+    let data_dir = temp_data_dir("live");
+    let fake = Fake::start();
+    fake.change(|world| world.hangs_after = Some(2));
+    fake.message(1, OWNER, "/investigate why the server is slow");
+    let daemon = fake.daemon(&data_dir);
+
+    fake.wait_for("the progress", |world| {
+        last_sent(world, "sendMessage", "Thinking").is_some()
+    });
+    let mut shown = 0;
+    fake.change(|world| {
+        shown = 1000 + world.message_id;
+        let progress = last_sent(world, "sendMessage", "Thinking").expect("sent");
+        assert_eq!(progress["reply_parameters"]["message_id"], 1);
+        assert_eq!(progress["disable_notification"], true);
+        let text = progress["text"].as_str().expect("a text");
+        assert_eq!(text.matches("✓ Writing down what I found").count(), 2);
+        assert!(world.typed > 0);
+        world.hangs_after = Some(4);
+    });
+    fake.wait_for("more progress", |world| {
+        last_sent(world, "editMessageText", "✓").is_some_and(|edit| {
+            let text = edit["text"].as_str().unwrap_or_default();
+            edit["message_id"] == shown && text.matches('✓').count() == 4
+        })
+    });
+    // Another question of the same kind has to wait, and she says so.
+    fake.message(2, OWNER, "/investigate something else");
+    fake.wait_for("what comes next", |world| {
+        last_sent(world, "sendMessage", "This is next").is_some()
+    });
+    fake.change(|world| world.hangs_after = None);
+    fake.wait_for("the tidying up", |world| {
+        last_sent(world, "deleteMessage", &shown.to_string()).is_some()
+    });
+    fake.change(|world| {
+        let place = |method: &str, text: &str| {
+            let found = |(sent, body): &(String, String)| sent == method && body.contains(text);
+            world.sent.iter().position(found).expect("sent")
+        };
+        let answer = place("sendMessage", "Report on 6 findings");
+        assert!(
+            answer < place("deleteMessage", &shown.to_string()),
+            "the answer comes first"
+        );
+    });
+
+    drop(daemon);
+    std::fs::remove_dir_all(&data_dir).expect("clean up");
+}
+
+#[test]
+fn a_failed_question_can_be_tried_again_and_replied_to() {
+    let data_dir = temp_data_dir("again");
+    let fake = Fake::start();
+    fake.change(|world| world.model_refuses = true);
+    fake.message(1, OWNER, "how full is the disk?");
+    let daemon = fake.daemon(&data_dir);
+    fake.wait_for("the failure", |world| {
+        last_sent(world, "sendMessage", "That did not work").is_some()
+    });
+    fake.change(|world| {
+        world.model_refuses = false;
+        let failure = last_sent(world, "sendMessage", "That did not work").expect("sent");
+        let button = &failure["reply_markup"]["inline_keyboard"][0][0];
+        assert_eq!(button["text"], "Try again");
+        // Pressed twice, and by a stranger first.
+        for (update, from) in [(2, 666), (3, OWNER), (4, OWNER)] {
+            world
+                .updates
+                .push(json!({"update_id": update, "callback_query": {
+                    "id": update.to_string(), "from": {"id": from}, "data": button["callback_data"],
+                    "message": {"message_id": 1001, "chat": {"id": OWNER}, "text": "?"},
+                }}));
+        }
+    });
+    fake.wait_for("the answer", |world| answers(world) == 1);
+    let mut answered = 0;
+    fake.wait_for("both presses", |world| {
+        let press = |(method, _): &&(String, String)| method == "answerCallbackQuery";
+        world.sent.iter().filter(press).count() == 2
+    });
+    fake.change(|world| {
+        assert_eq!(world.model_calls, 1);
+        // Every message counts, so its place tells its ID.
+        let place = world
+            .sent
+            .iter()
+            .position(|(_, body)| body.contains("40% full"));
+        answered = 1001 + i64::try_from(place.expect("sent")).expect("small");
+    });
+
+    // A reply finds its conversation, although nothing in the text says so.
+    fake.message(5, OWNER, "/new");
+    let answer = json!({
+        "message_id": answered, "chat": {"id": OWNER}, "text": "40% full\n\n1 s",
+    });
+    thread::sleep(Duration::from_millis(500));
+    fake.reply(6, "what do you see?", &answer);
+    fake.wait_for("the old conversation", |world| {
+        last_sent(world, "sendMessage", "seen: how full is the disk?").is_some()
     });
 
     drop(daemon);
@@ -590,7 +720,7 @@ fn an_investigation_survives_a_restart_and_delivers_its_report() {
     fake.wait_for("the quick answer", |world| answers(world) == 1);
     fake.message(3, OWNER, "/status");
     fake.wait_for("the status", |world| {
-        let running = "1 running, 3 step(s) so far: [investigate] why the server is slow";
+        let running = "▸ [investigate] why the server is slow (";
         world.sent.iter().any(|(_, body)| body.contains(running))
     });
     drop(first);
@@ -1032,7 +1162,7 @@ fn each_merge_brings_one_release_note() {
     fake.change(|world| {
         let (_, body) = world.sent.last().expect("the note");
         assert!(body.contains("Release note: Add-dark-mode"), "{body}");
-        assert!(body.contains("[trigger 1: Write a release note"), "{body}");
+        assert!(body.contains("Trigger 1: Write a release note"), "{body}");
     });
     check_triggers(&database);
 
@@ -1082,7 +1212,7 @@ fn what_telegram_refuses_is_not_lost() {
     fake.change(|world| world.telegram_refuses = true);
     fake.message(1, OWNER, "how full is the disk?");
     let daemon = fake.daemon(&data_dir);
-    // The note that it is queued, then the report as a message and as a file.
+    // The report with its formatting, without, and as a file.
     fake.wait_for("refused sends", |world| world.refused_sends >= 3);
     fake.change(|world| {
         assert!(world.sent.is_empty());
@@ -1182,7 +1312,7 @@ fn a_used_up_day_pauses_her_until_the_limit_is_raised() {
     fake.message(2, OWNER, "how full is the disk now?");
     fake.message(3, OWNER, "/watch every 30m is the site up?");
     fake.wait_for("the refusal", |world| {
-        said("Job 2 failed: today's spending limit of $0.50 is used up")(world) == 1
+        said("That did not work: today's spending limit of $0.50 is used up")(world) == 1
     });
     fake.message(4, OWNER, "/spending");
     fake.wait_for("the sums", |world| {

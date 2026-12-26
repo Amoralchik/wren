@@ -93,6 +93,7 @@ wren/
     spending.rs     # what model calls cost, and the limits
     changes.rs      # approved edits to files on the server
     review.rs       # weekly environment review
+    markup.rs       # the simple formatting of her answers
     triggers.rs     # tasks she does when something happens
   tests/
   data/             # gitignored in the code repo
@@ -147,6 +148,7 @@ Fifteen small phases, one pull request each, and Wren is usable from phase 1. Do
 | 12 | Reliability (added on 2026-12-23) | Daily backups and `wren restore`, a heartbeat for an outside monitor, approved changes finished after a crash, `wren memory history` | She knows a fact again after her database is damaged and restored, a half-written file is completed at the next start, and the heartbeat stops while the chat is down |
 | 13 | Quieter watches (added on 2026-12-25) | No model call when a check finds everything as it was, a daily reminder of an open problem, a message when it recovers, a warning at 80% of a spending limit | An unchanged check makes no model call, the first check of a day still does, and a problem brings one reminder a day and one message when it is over |
 | 14 | Triggers (added on 2026-12-26) | A cheap check without the model that starts a job when its result changes, suggested by her and approved by you. Details below | A merge to `main` of a test repository brings one release note, and 50 checks without a merge make no model call |
+| 15 | Live look (added on 2026-12-26) | Her steps in plain words while she works, in Telegram and `wren ui`, answers with simple formatting, time and cost instead of job numbers, a button to try again | A long task shows its steps in one message, and only the answer stays |
 
 Phases 0 to 3 are the core. If you stop there you already have a working remote agent. Phases 6 to 8 are what make her yours.
 

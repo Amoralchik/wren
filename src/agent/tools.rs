@@ -20,6 +20,9 @@ use super::{SECRET_ENV, truncate};
 
 /// Name of the tool that writes to a job's notes.
 pub const NOTE: &str = "note";
+/// The argument that says in plain words what a call is for. Only the owner
+/// reads it, so a call without it works too.
+pub const DOING: &str = "doing";
 pub const SEARCH_JOURNAL: &str = "search_journal";
 pub const USE_SKILL: &str = "use_skill";
 pub const PROPOSE_CHANGE: &str = "propose_change";
@@ -91,9 +94,10 @@ impl Tools {
                 json!({
                     "type": "object",
                     "properties": {
-                        "command": {"type": "string", "description": "For example: df -h"}
+                        "command": {"type": "string", "description": "For example: df -h"},
+                        DOING: doing()
                     },
-                    "required": ["command"]
+                    "required": ["command", DOING]
                 }),
             ),
             ToolSpec::function(
@@ -103,9 +107,10 @@ impl Tools {
                 json!({
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "Absolute path of the file"}
+                        "path": {"type": "string", "description": "Absolute path of the file"},
+                        DOING: doing()
                     },
-                    "required": ["path"]
+                    "required": ["path", DOING]
                 }),
             ),
         ]
@@ -319,6 +324,14 @@ impl Tools {
                 extra_fits && safe.words == start
             })
     }
+}
+
+fn doing() -> serde_json::Value {
+    json!({
+        "type": "string",
+        "description": "What you are doing, for the owner who watches: two to six plain words in \
+            their language, such as: Checking the disk space"
+    })
 }
 
 /// The lines of a list, without blank ones and `#` comments.

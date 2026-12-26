@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 /// What changed after phase 2, in order. `PRAGMA user_version` counts how
 /// many of them a database already has.
-const UPGRADES: [&str; 13] = [
+const UPGRADES: [&str; 14] = [
     // Jobs that came in as a Telegram message.
     "ALTER TABLE jobs ADD COLUMN message_id INTEGER;
      ALTER TABLE jobs ADD COLUMN delivered_at INTEGER;",
@@ -131,6 +131,10 @@ const UPGRADES: [&str; 13] = [
      ALTER TABLE jobs ADD COLUMN trigger_id INTEGER;
      ALTER TABLE jobs ADD COLUMN event TEXT;
      CREATE INDEX jobs_by_trigger ON jobs (trigger_id);",
+    // The message in Telegram that shows how a job is going, and which
+    // messages hold the result of which job.
+    "ALTER TABLE jobs ADD COLUMN progress_message INTEGER;
+     CREATE TABLE results (message_id INTEGER PRIMARY KEY, job INTEGER NOT NULL);",
 ];
 
 /// How much of a chat the model gets to see again.
@@ -146,7 +150,7 @@ const REQUEST_PREVIEW_CHARS: usize = 60;
 const COLUMNS: &str = "id, request, status, answer, note, turns, cost_usd, attempts, \
     datetime(created_at, 'unixepoch'), datetime(started_at, 'unixepoch'), \
     datetime(finished_at, 'unixepoch'), kind, watch_id, quoted, \
-    trigger_id, event";
+    trigger_id, event, coalesce(finished_at, unixepoch()) - started_at";
 
 /// The text after a command such as `/watch`, when the message is one.
 pub fn after_command<'a>(text: &'a str, command: &str) -> Option<&'a str> {
@@ -222,6 +226,22 @@ pub struct Job {
     /// The trigger that started this job, and what happened.
     pub trigger_id: Option<i64>,
     event: Option<String>,
+    /// How long it has been running, or how long it took.
+    pub seconds: Option<i64>,
+}
+
+/// A job that the owner watches in Telegram.
+#[derive(Debug)]
+pub struct Watched {
+    pub job: Job,
+    /// The owner's message.
+    pub asked: i64,
+    /// The message that shows how it is going, once there is one.
+    pub progress: Option<i64>,
+    /// Whether the owner has the result.
+    pub delivered: bool,
+    /// Seconds since the owner asked.
+    pub age: i64,
 }
 
 /// The message that the owner replies to in Telegram.
@@ -268,6 +288,7 @@ impl Job {
             quoted: row.get(13)?,
             trigger_id: row.get(14)?,
             event: row.get(15)?,
+            seconds: row.get(16)?,
         })
     }
 
@@ -276,6 +297,16 @@ impl Job {
         match &self.event {
             Some(event) => format!("{}\n\n{event}", self.request),
             None => with_quote(&self.request, self.quoted.as_deref()),
+        }
+    }
+
+    /// How long it took and what it cost, such as `18 s · $0.01`.
+    pub fn used(&self) -> String {
+        let time = duration(self.seconds.unwrap_or(0));
+        match self.cost_usd.unwrap_or(0.0) {
+            cost if cost <= 0.0 => time,
+            cost if cost < 0.01 => format!("{time} · under $0.01"),
+            cost => format!("{time} · ${cost:.2}"),
         }
     }
 
@@ -311,6 +342,15 @@ impl Job {
         }
         let kept: String = one_line.chars().take(REQUEST_PREVIEW_CHARS).collect();
         format!("{kept}...")
+    }
+}
+
+/// A time span in one or two units, such as `1 h 5 min`.
+pub fn duration(seconds: i64) -> String {
+    match (seconds / 3600, seconds / 60 % 60) {
+        (0, 0) => format!("{} s", seconds.max(0)),
+        (0, minutes) => format!("{minutes} min"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
     }
 }
 
@@ -670,11 +710,86 @@ impl Queue {
             ))
             .map_err(db)?;
         let jobs = statement
-            .query_map([], |row| Ok((Job::from_row(row)?, row.get(16)?)))
+            .query_map([], |row| Ok((Job::from_row(row)?, row.get(17)?)))
             .map_err(db)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db)?;
         Ok(jobs)
+    }
+
+    /// What the owner asked in Telegram and is not finished, and what is, but
+    /// still has a message that shows how it is going.
+    pub fn watched(&self) -> Result<Vec<Watched>, String> {
+        let mut statement = self
+            .conn
+            .prepare(&format!(
+                "SELECT {COLUMNS}, message_id, progress_message, delivered_at IS NOT NULL,
+                        unixepoch() - created_at
+                 FROM jobs
+                 WHERE message_id IS NOT NULL
+                   AND (status IN ('queued', 'running')
+                        OR (progress_message IS NOT NULL AND delivered_at IS NOT NULL))
+                 ORDER BY id"
+            ))
+            .map_err(db)?;
+        let watched = statement
+            .query_map([], |row| {
+                Ok(Watched {
+                    job: Job::from_row(row)?,
+                    asked: row.get(17)?,
+                    progress: row.get(18)?,
+                    delivered: row.get(19)?,
+                    age: row.get(20)?,
+                })
+            })
+            .map_err(db)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db)?;
+        Ok(watched)
+    }
+
+    pub fn set_progress_message(&self, id: i64, message_id: Option<i64>) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE jobs SET progress_message = ?2 WHERE id = ?1",
+                params![id, message_id],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    /// Remembers which message holds the result of a job, for replies to it.
+    /// A new bot counts from 1 again, so the latest one wins.
+    pub fn remember_result(&self, message_id: i64, job_id: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO results (message_id, job) VALUES (?1, ?2)",
+                params![message_id, job_id],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    pub fn job_of_result(&self, message_id: i64) -> Result<Option<i64>, String> {
+        self.conn
+            .query_row(
+                "SELECT job FROM results WHERE message_id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    /// How many jobs of any kind she is working on now.
+    pub fn running(&self) -> Result<u32, String> {
+        self.conn
+            .query_row(
+                "SELECT count(*) FROM jobs WHERE status = 'running'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db)
     }
 
     /// The current time in words, for the prompt. `SQLite` knows the server's
@@ -1069,6 +1184,48 @@ pub mod tests {
         assert_eq!(job.expect("a job").note, None);
         queue.finish(id, &outcome("report")).expect("finish");
         assert_eq!(queue.undelivered().expect("list").len(), 1);
+    }
+
+    #[test]
+    fn what_a_job_used_is_told_in_short() {
+        let queue = memory_queue();
+        let id = queue.enqueue("a", Kind::Ask).expect("enqueue");
+        let mut job = queue.get(id).expect("get").expect("the job");
+        for (seconds, cost, expected) in [
+            (None, None, "0 s"),
+            (Some(18), Some(0.012), "18 s · $0.01"),
+            (Some(59), Some(0.0004), "59 s · under $0.01"),
+            (Some(200), Some(1.5), "3 min · $1.50"),
+            (Some(3900), None, "1 h 5 min"),
+        ] {
+            (job.seconds, job.cost_usd) = (seconds, cost);
+            assert_eq!(job.used(), expected);
+        }
+    }
+
+    #[test]
+    fn a_job_is_watched_until_its_progress_message_is_gone() {
+        let queue = memory_queue();
+        queue
+            .enqueue("not from Telegram", Kind::Ask)
+            .expect("queue");
+        let id = queue
+            .enqueue_message("a", 5, Kind::Investigate, None)
+            .expect("queue")
+            .expect("id");
+        let watched = || {
+            let all = queue.watched().expect("list");
+            all.first()
+                .map(|w| (w.job.id, w.asked, w.progress, w.delivered))
+        };
+        assert_eq!(watched(), Some((id, 5, None, false)));
+        queue.set_progress_message(id, Some(6)).expect("set");
+        queue.finish(id, &outcome("report")).expect("finish");
+        assert_eq!(watched(), None, "the result goes first");
+        queue.mark_delivered(id).expect("mark");
+        assert_eq!(watched(), Some((id, 5, Some(6), true)));
+        queue.set_progress_message(id, None).expect("set");
+        assert_eq!(watched(), None);
     }
 
     #[test]

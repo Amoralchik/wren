@@ -121,7 +121,9 @@ pub fn system_prompt(kind: Kind, now: &str, known: &str) -> String {
      - `[redacted]` stands for a password or a key. Never try to get at the value another way.\n\
      - Base the answer on what the tools returned, not on guesses. Say so when you could not find out.\n\
      - Keep the answer short and direct. Lead with the answer itself.\n\
-     - Write plain text. Markdown bold, headings and tables are not rendered.\n\
+     - Simple Markdown is shown: **bold** for the main result, `code` for names, paths and \
+       commands, short lists, and ``` around output. Use it where it helps. Tables and links \
+       with a title are not shown.\n\
      - You cannot save to your memory yourself. After each job, facts and steps worth \
        keeping are suggested to the owner, who approves them. If the owner asks you to remember \
        something or to save a skill, say you will suggest it.\n\

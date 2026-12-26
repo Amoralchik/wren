@@ -288,14 +288,14 @@ fn wrap_up(setup: &Setup, mut progress: Progress, reason: String) -> Result<Outc
 
 fn over_budget(budget: &Budget, progress: &Progress) -> Option<String> {
     if progress.turns >= budget.turns {
-        Some(format!("turn budget of {} used up", budget.turns))
+        Some(format!("the limit of {} steps is reached", budget.turns))
     } else if progress.seconds >= budget.time.as_secs_f64() {
         Some(format!(
-            "time budget of {} seconds used up",
+            "the limit of {} seconds is reached",
             budget.time.as_secs()
         ))
     } else if progress.cost_usd >= budget.cost_usd {
-        Some(format!("cost budget of ${} used up", budget.cost_usd))
+        Some(format!("the limit of ${} is reached", budget.cost_usd))
     } else {
         None
     }
@@ -526,9 +526,9 @@ mod tests {
             ..budget()
         };
         for (tight, turns, reason) in [
-            (tight_turns, 2, "turn budget of 2 used up"),
-            (tight_cost, 2, "cost budget of $0.02 used up"),
-            (tight_time, 0, "time budget of 0 seconds used up"),
+            (tight_turns, 2, "the limit of 2 steps is reached"),
+            (tight_cost, 2, "the limit of $0.02 is reached"),
+            (tight_time, 0, "the limit of 0 seconds is reached"),
         ] {
             let mut replies = vec![calls(&["c1"]), calls(&["c2"])];
             replies.truncate(turns);

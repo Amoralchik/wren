@@ -1,9 +1,11 @@
 //! The Telegram bot chat.
 //!
-//! Two loops, each on its own thread: `receive` long-polls for messages and
-//! queues them, `deliver` sends finished jobs back. What still has to be sent
+//! Three loops, each on its own thread: `receive` long-polls for messages and
+//! queues them, `show` lets the owner watch her work, and `deliver` sends
+//! finished jobs back. What still has to be sent
 //! lives in the job table, so a restart or an outage loses nothing.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -14,7 +16,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::agent::truncate;
-use crate::jobs::queue::{FAILED, Job, Kind, Queue, RUNNING, Replied, after_command};
+use crate::jobs::queue::{
+    DONE, FAILED, Job, Kind, Queue, RUNNING, Replied, Watched, after_command, duration,
+};
+use crate::jobs::steps::{self, Step};
+use crate::markup;
 use crate::memory;
 use crate::notices;
 use crate::settings;
@@ -30,6 +36,12 @@ const DEFAULT_API_BASE: &str = "https://api.telegram.org";
 const POLL_SECONDS: u64 = 50;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(POLL_SECONDS + 15);
 const DELIVER_WAIT: Duration = Duration::from_secs(1);
+const SHOW_WAIT: Duration = Duration::from_secs(1);
+/// Telegram shows "typing" for five seconds at a time.
+const TYPING: Duration = Duration::from_secs(4);
+/// A quick answer needs no message on how it is going.
+const SHOW_AFTER_SECONDS: i64 = 3;
+const SHOWN_STEPS: usize = 6;
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(60);
 /// Without contact for this long, the chat counts as down. A quiet poll takes
@@ -44,6 +56,7 @@ const MAX_NOTE_CHARS: usize = 500;
 const STATUS_JOBS: u32 = 5;
 const APPROVE: &str = "yes";
 const REJECT: &str = "no";
+const RETRY: &str = "retry ";
 
 /// How much of an answer that went as a file is quoted.
 const MAX_QUOTED_CHARS: usize = 4000;
@@ -133,6 +146,8 @@ struct Whole<'a> {
     content: &'a str,
     caption: &'a str,
     buttons: Option<Value>,
+    /// The text with its formatting, if it has any.
+    html: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -168,7 +183,8 @@ struct Quote {
 
 impl Incoming {
     /// The job that this message is the result of: from the name of the file,
-    /// or from the last line of the text. See `send_result` and `summary`.
+    /// or from the last line of the text. That is how messages were marked
+    /// before the database knew them, see `Queue::job_of_result`.
     fn job(&self) -> Option<i64> {
         if let Some(document) = &self.document {
             let name = document.file_name.as_deref()?;
@@ -293,6 +309,15 @@ impl Telegram {
         })
     }
 
+    /// Lets the owner watch what she is working on. Never returns.
+    pub fn show(&self, queue: &Queue) -> Infallible {
+        let mut shown = HashMap::new();
+        let mut typed = None;
+        keep_going("show", SHOW_WAIT, || {
+            self.show_work(queue, &mut shown, &mut typed)
+        })
+    }
+
     /// Whether messages have been coming in and going out lately.
     pub fn is_connected(&self) -> bool {
         [&self.received, &self.delivered].into_iter().all(|last| {
@@ -370,14 +395,15 @@ impl Telegram {
             Action::Status => status(&queue.list(STATUS_JOBS)?),
             Action::Job(kind, request) => {
                 let replied = replied(queue, message)?;
-                match queue.enqueue_message(request, message.message_id, kind, replied.as_ref())? {
-                    Some(id) if kind.is_long() => {
-                        format!("Job {id} queued. This can take a while; you get a report.")
-                    }
-                    Some(id) => format!("Job {id} queued."),
-                    // Telegram sent it again after a restart.
-                    None => return Ok(()),
+                let id =
+                    queue.enqueue_message(request, message.message_id, kind, replied.as_ref())?;
+                // Otherwise Telegram sent it again after a restart.
+                if id.is_some()
+                    && let Err(error) = self.type_along()
+                {
+                    eprintln!("telegram: {}", error.into_text());
                 }
+                return Ok(());
             }
         };
         // The job is safely queued, so a lost acknowledgement is no reason to
@@ -388,13 +414,86 @@ impl Telegram {
         Ok(())
     }
 
+    fn type_along(&self) -> Result<(), CallError> {
+        let request = json!({"chat_id": self.owner_id, "action": "typing"});
+        self.call("sendChatAction", &request).map(drop)
+    }
+
+    /// Keeps one message per job up to date with what she is doing, and takes
+    /// it away once the result is there. `shown` holds what each one says,
+    /// `typed` when Telegram last heard that she is typing.
+    fn show_work(
+        &self,
+        queue: &Queue,
+        shown: &mut HashMap<i64, String>,
+        typed: &mut Option<Instant>,
+    ) -> Result<(), String> {
+        let watched = queue.watched()?;
+        shown.retain(|id, _| watched.iter().any(|w| w.job.id == *id));
+        if watched.iter().any(|w| w.job.status == RUNNING)
+            && typed.is_none_or(|typed| typed.elapsed() >= TYPING)
+        {
+            self.type_along().map_err(CallError::into_text)?;
+            *typed = Some(Instant::now());
+        }
+        for work in watched {
+            let id = work.job.id;
+            let request = json!({"chat_id": self.owner_id, "message_id": work.progress});
+            if work.delivered {
+                // Refused when the owner deleted it already.
+                if let Err(CallError::Failed(error)) = self.call("deleteMessage", &request) {
+                    return Err(error);
+                }
+                queue.set_progress_message(id, None)?;
+                continue;
+            }
+            let Some(text) = progress_text(&work, &steps::read(&self.data_dir, id)) else {
+                continue;
+            };
+            if shown.get(&id) == Some(&text) {
+                continue;
+            }
+            let sent = if work.progress.is_some() {
+                let mut request = request;
+                request["text"] = json!(text);
+                request["parse_mode"] = json!("HTML");
+                self.call("editMessageText", &request).map(|_| None)
+            } else {
+                self.call(
+                    "sendMessage",
+                    &json!({
+                        "chat_id": self.owner_id,
+                        "text": text,
+                        "parse_mode": "HTML",
+                        "disable_notification": true,
+                        "reply_parameters": reply_parameters(work.asked),
+                    }),
+                )
+                .map(|sent| sent["message_id"].as_i64())
+            };
+            match sent {
+                Ok(Some(message_id)) => queue.set_progress_message(id, Some(message_id))?,
+                // Refused when it says the same already, or is gone.
+                Ok(None) | Err(CallError::Rejected(_)) => {}
+                Err(CallError::Failed(error)) => return Err(error),
+            }
+            shown.insert(id, text);
+        }
+        Ok(())
+    }
+
     /// Only what Telegram accepted counts as delivered. One result that it
     /// refuses is tried again later, and does not hold up the others.
     fn deliver_finished(&self, queue: &Queue) -> Result<(), String> {
         let mut refused = Ok(());
         for (job, message_id) in queue.undelivered()? {
             match self.send_result(&job, message_id) {
-                Ok(()) => eprintln!("job {}: delivered", job.id),
+                Ok(sent) => {
+                    eprintln!("job {}: delivered", job.id);
+                    if let Some(sent) = sent {
+                        queue.remember_result(sent, job.id)?;
+                    }
+                }
                 Err(CallError::Rejected(error)) => {
                     refused = Err(format!("the result of job {} was refused: {error}", job.id));
                     continue;
@@ -444,6 +543,7 @@ impl Telegram {
                 buttons: Some(json!({"inline_keyboard": [
                     [button("Approve", APPROVE), button("Reject", REJECT)],
                 ]})),
+                html: None,
             };
             self.send_whole(None, &whole)
                 .map_err(CallError::into_text)?;
@@ -460,6 +560,11 @@ impl Telegram {
                 "telegram: ignored a button pressed by user {}",
                 press.from.id
             );
+            return;
+        }
+        let retry = press.data.as_deref().and_then(|d| d.strip_prefix(RETRY));
+        if let Some(id) = retry {
+            self.retry(queue, press, id);
             return;
         }
         let said = match press.data.as_deref().and_then(read_press) {
@@ -512,7 +617,30 @@ impl Telegram {
         }
     }
 
-    fn send_result(&self, job: &Job, message_id: Option<i64>) -> Result<(), CallError> {
+    /// Carries out a press on Try again, and takes the button away.
+    fn retry(&self, queue: &Queue, press: &Press, id: &str) {
+        let said = match id.parse().map(|id| queue.retry(id)) {
+            Ok(Ok(true)) => "Trying again.".to_owned(),
+            Ok(Err(error)) => format!("That did not work: {}", truncate(&error, 100)),
+            _ => "There is nothing to try again here.".to_owned(),
+        };
+        let mut calls = vec![(
+            "answerCallbackQuery",
+            json!({"callback_query_id": press.id, "text": said}),
+        )];
+        if let Some(message) = &press.message {
+            let request = json!({"chat_id": self.owner_id, "message_id": message.message_id});
+            calls.push(("editMessageReplyMarkup", request));
+        }
+        for (method, request) in calls {
+            if let Err(error) = self.call(method, &request) {
+                eprintln!("telegram {method}: {}", error.into_text());
+            }
+        }
+    }
+
+    /// Returns the ID of the message it is in.
+    fn send_result(&self, job: &Job, message_id: Option<i64>) -> Result<Option<i64>, CallError> {
         let summary = summary(job);
         let answer = job.answer.as_deref().unwrap_or_default().trim();
         let text = if answer.is_empty() {
@@ -520,28 +648,48 @@ impl Telegram {
         } else {
             format!("{answer}\n\n{summary}")
         };
+        // A check comes again by itself.
+        let can_retry = job.status == FAILED && job.watch_id.is_none();
+        let html = if answer.is_empty() {
+            markup::escape(&summary)
+        } else {
+            let summary = markup::escape(&summary);
+            format!("{}\n\n<i>{summary}</i>", markup::html(answer))
+        };
         let whole = Whole {
             text: &text,
-            file_name: &format!("job-{}.md", job.id),
+            file_name: if job.kind.is_long() {
+                "report.md"
+            } else {
+                "answer.md"
+            },
             content: if answer.is_empty() { &text } else { answer },
             caption: &if units(&text) > MAX_MESSAGE_UNITS {
                 format!("The answer is long, so it is in the file.\n{summary}")
             } else {
                 summary
             },
-            buttons: None,
+            buttons: can_retry.then(|| {
+                let data = format!("{RETRY}{}", job.id);
+                json!({"inline_keyboard": [[{"text": "Try again", "callback_data": data}]]})
+            }),
+            html: Some(html),
         };
         self.send_whole(message_id, &whole)
     }
 
-    /// Sends a message, or a file when it is too long or refused.
-    fn send_whole(&self, reply_to: Option<i64>, whole: &Whole) -> Result<(), CallError> {
+    /// Sends a message, without its formatting when that is refused, or a
+    /// file when it is too long or refused as well.
+    fn send_whole(&self, reply_to: Option<i64>, whole: &Whole) -> Result<Option<i64>, CallError> {
         if units(whole.text) <= MAX_MESSAGE_UNITS {
-            match self.send_message(reply_to, whole.text, whole.buttons.as_ref()) {
-                Err(CallError::Rejected(error)) => {
-                    eprintln!("telegram: {}, trying a file: {error}", whole.file_name);
+            let html = whole.html.as_deref().map(|html| (html, true));
+            for (text, is_html) in html.into_iter().chain([(whole.text, false)]) {
+                match self.send_message(reply_to, text, is_html, whole.buttons.as_ref()) {
+                    Err(CallError::Rejected(error)) => {
+                        eprintln!("telegram: {} was refused: {error}", whole.file_name);
+                    }
+                    sent => return sent,
                 }
-                sent => return sent,
             }
         }
         self.send_file(reply_to, whole)
@@ -549,30 +697,36 @@ impl Telegram {
 
     /// Sends a text, cut when it is too long for one message.
     fn send_text(&self, reply_to: Option<i64>, text: &str) -> Result<(), CallError> {
-        self.send_message(reply_to, &fit(text, MAX_MESSAGE_UNITS), None)
+        self.send_message(reply_to, &fit(text, MAX_MESSAGE_UNITS), false, None)
+            .map(drop)
     }
 
     fn send_message(
         &self,
         reply_to: Option<i64>,
         text: &str,
+        is_html: bool,
         buttons: Option<&Value>,
-    ) -> Result<(), CallError> {
+    ) -> Result<Option<i64>, CallError> {
         let mut request = json!({
             "chat_id": self.owner_id,
             "text": text,
             "link_preview_options": {"is_disabled": true},
         });
+        if is_html {
+            request["parse_mode"] = json!("HTML");
+        }
         if let Some(message_id) = reply_to {
             request["reply_parameters"] = reply_parameters(message_id);
         }
         if let Some(buttons) = buttons {
             request["reply_markup"] = buttons.clone();
         }
-        self.call("sendMessage", &request).map(|_| ())
+        self.call("sendMessage", &request)
+            .map(|sent| sent["message_id"].as_i64())
     }
 
-    fn send_file(&self, reply_to: Option<i64>, whole: &Whole) -> Result<(), CallError> {
+    fn send_file(&self, reply_to: Option<i64>, whole: &Whole) -> Result<Option<i64>, CallError> {
         let owner_id = self.owner_id.to_string();
         let reply = reply_to.map(|id| reply_parameters(id).to_string());
         let caption = fit(whole.caption, MAX_CAPTION_UNITS);
@@ -593,7 +747,7 @@ impl Telegram {
                 format!("multipart/form-data; boundary={boundary}"),
             )
             .send(body.as_bytes());
-        self.read(response).map(|_| ())
+        self.read(response).map(|sent| sent["message_id"].as_i64())
     }
 
     fn call(&self, method: &str, request: &Value) -> Result<Value, CallError> {
@@ -701,7 +855,7 @@ fn replied(queue: &Queue, message: &Incoming) -> Result<Option<Replied>, String>
     let Some(to) = &message.reply_to_message else {
         return Ok(None);
     };
-    let job = to.job();
+    let job = queue.job_of_result(to.message_id)?.or_else(|| to.job());
     let text = if let Some(quote) = &message.quote {
         quote.text.clone()
     } else if let Some(text) = &to.text {
@@ -720,12 +874,52 @@ fn replied(queue: &Queue, message: &Incoming) -> Result<Option<Replied>, String>
     Ok((job.is_some() || !text.is_empty()).then_some(Replied { job, text }))
 }
 
+/// What she is doing now, as Telegram takes it. Nothing for a job that has
+/// only just begun: many are done before anyone could read it.
+fn progress_text(work: &Watched, steps: &[Step]) -> Option<String> {
+    let job = &work.job;
+    if job.status != RUNNING {
+        let behind = "I am still busy with something else. This is next.";
+        return (work.age >= SHOW_AFTER_SECONDS).then(|| behind.to_owned());
+    }
+    let seconds = job.seconds.unwrap_or(0);
+    if seconds < SHOW_AFTER_SECONDS {
+        return None;
+    }
+    let mut lines = Vec::new();
+    if job.kind.is_long() {
+        lines.push("This can take a while. You get a report at the end.\n".to_owned());
+    }
+    let hidden = steps.len().saturating_sub(SHOWN_STEPS);
+    if hidden > 0 {
+        lines.push(format!("<i>{hidden} earlier steps</i>"));
+    }
+    for step in &steps[hidden..] {
+        let doing = markup::escape(&step.doing);
+        lines.push(match step.found {
+            Some(_) => format!("✓ {doing}"),
+            None => format!("▸ <b>{doing}…</b>"),
+        });
+    }
+    if steps.last().is_none_or(|step| step.found.is_some()) {
+        lines.push("▸ <b>Thinking…</b>".to_owned());
+    }
+    // In coarse steps, so the message is not changed every second.
+    let time = duration(if seconds < 60 {
+        (seconds - seconds % 5).max(SHOW_AFTER_SECONDS)
+    } else {
+        seconds
+    });
+    lines.push(format!("\n<i>{time}</i>"));
+    Some(lines.join("\n"))
+}
+
 /// A few lines on how the job went, to go under its answer.
 fn summary(job: &Job) -> String {
     let went = how_it_went(job);
     match job.trigger_id {
         // Nobody asked just now, so say where it comes from.
-        Some(id) => format!("[trigger {id}: {}]\n{went}", truncate(&job.request, 100)),
+        Some(id) => format!("Trigger {id}: {}\n{went}", truncate(&job.request, 100)),
         None => went,
     }
 }
@@ -737,19 +931,18 @@ fn how_it_went(job: &Job) -> String {
         return if job.status == FAILED {
             format!("I cannot check {watch}\n{note}")
         } else {
-            format!("[{watch}]")
+            format!("Watch {watch_id}: {}", job.request)
         };
     }
     if job.status == FAILED {
-        let hint = job.retry_hint().map(|hint| format!("\n{hint}"));
-        return format!("Job {} failed: {note}{}", job.id, hint.unwrap_or_default());
+        let kept = if job.kind.is_long() {
+            "\nMy work so far is kept, so I can go on from there."
+        } else {
+            ""
+        };
+        return format!("That did not work: {note}{kept}");
     }
-    let used = format!(
-        "[job {}, turns: {}, cost: ${:.4}]",
-        job.id,
-        job.turns.unwrap_or(0),
-        job.cost_usd.unwrap_or(0.0)
-    );
+    let used = job.used();
     if note.is_empty() {
         used
     } else {
@@ -775,11 +968,13 @@ fn status(jobs: &[Job]) -> String {
     let lines: Vec<String> = jobs
         .iter()
         .map(|job| {
-            let so_far = match job.turns {
-                Some(turns) if job.status == RUNNING => format!(", {turns} step(s) so far"),
-                _ => String::new(),
-            };
-            format!("{} {}{so_far}: {}", job.id, job.status, job.short_request())
+            let request = job.short_request();
+            match job.status.as_str() {
+                DONE => format!("✓ {request}"),
+                FAILED => format!("✗ {request}"),
+                RUNNING => format!("▸ {request} ({} so far)", job.used()),
+                _ => format!("… {request} (waiting)"),
+            }
         })
         .collect();
     lines.join("\n")

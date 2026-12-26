@@ -9,6 +9,7 @@ mod cli;
 mod daemon;
 mod heartbeat;
 mod jobs;
+mod markup;
 mod memory;
 mod notices;
 mod review;
