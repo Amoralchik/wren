@@ -31,14 +31,14 @@ sudo install -m 644 docs/wren.service /etc/systemd/system/wren.service
 
 You can also allow more from the chat. Ask her for something she may not do, such as "check the version of hermes", and she suggests the exact command or the folder, with buttons. What you approve is kept in her database, and your two lists stay as they are. `/allowed` shows it, and `/disallow 12` takes number 12 back. She cannot judge whether a command is harmless, so approve only what you know changes nothing.
 
-This does not open what the server keeps closed to her user. She says so when a program or folder is out of her reach, such as one in the home folder of another user. To let her read one folder there, with everything in it:
+This does not open what the server keeps closed to her user. When a folder is out of her reach, such as one in the home folder of another user, she gives you the commands that open it. They let her read that folder, with everything in it, also after an update:
 
 ```bash
 sudo setfacl -m u:wren:x /home/ubuntu /home/ubuntu/.hermes
-sudo setfacl -R -m u:wren:rX /home/ubuntu/.hermes/hermes-agent
+sudo setfacl -R -m u:wren:rX,d:u:wren:rX /home/ubuntu/.hermes/hermes-agent
 ```
 
-Check first that no keys are in there.
+Check first that no keys are in there. A program that is installed for another user only may still not start for her, but she can often read its version from a file.
 
 **Coming from a version without `safe-folders.txt`?** Add it, or she can read no files. In `safe-commands.txt`, a line no longer allows options after it: write out those you need, or end the line with ` *`. The example file explains when that is safe.
 

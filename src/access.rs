@@ -39,9 +39,10 @@ pub fn check_command(tools: &Tools, command: &str, why: &str) -> Result<String, 
     let program = find_program(name).ok_or_else(|| {
         format!(
             "Wren's own user on the server cannot start a program '{name}', so allowing it would \
-             not help. If it is in a folder that is not searched, give its full path. It may \
-             also be in the home folder of another user, which is closed to her: then tell the \
-             owner that they have to open it on the server first"
+             not help. It is probably installed for another user only. If a file tells the same, \
+             such as pyproject.toml or package.json for a version, suggest its folder as `path` \
+             instead. Otherwise ask the owner to run this themselves and send you the \
+             output:\n{command}"
         )
     })?;
     // With her own commands she could approve what she suggests.
@@ -59,11 +60,23 @@ pub fn check_path(data_dir: &Path, tools: &Tools, path: &str, why: &str) -> Resu
     if !asked.is_absolute() {
         return Err(format!("'{path}' is not an absolute path"));
     }
+    // Before anything that could lead to commands for opening it.
+    if is_secret_file(asked) {
+        return Err(format!("'{path}' looks like a secret or key file"));
+    }
     let closed = |error: std::io::Error| match error.kind() {
-        ErrorKind::PermissionDenied => format!(
-            "the server itself does not let Wren's user open '{path}', so allowing it here would \
-             not help. Tell the owner that they have to give her user access on the server first"
-        ),
+        ErrorKind::PermissionDenied => match commands_to_open(asked) {
+            Some(commands) => format!(
+                "the server itself does not let Wren's user open '{path}', so the owner has to \
+                 open it there first. Give them these commands exactly as they are, to paste on \
+                 the server. Say that they let you read everything in there, so it must hold no \
+                 keys, and that they should ask you again afterwards:\n{commands}"
+            ),
+            None => format!(
+                "the server itself does not let Wren's user open '{path}'. Suggest only the \
+                 project folder or file you need, not a whole home folder"
+            ),
+        },
         _ => format!("could not open '{path}': {error}"),
     };
     let real = asked.canonicalize().map_err(closed)?;
@@ -77,7 +90,7 @@ pub fn check_path(data_dir: &Path, tools: &Tools, path: &str, why: &str) -> Resu
     if tools.may_read(&real) {
         return Err(format!("'{path}' is allowed already. Read it"));
     }
-    if is_secret_file(asked) || is_secret_file(&real) {
+    if is_secret_file(&real) {
         return Err(format!("'{path}' looks like a secret or key file"));
     }
     if real.parent().is_none() {
@@ -94,6 +107,43 @@ pub fn check_path(data_dir: &Path, tools: &Tools, path: &str, why: &str) -> Resu
         return Err(format!("'{path}' has a name that is not plain text"));
     }
     Ok(shown)
+}
+
+/// What the owner can paste on the server to let her read a folder or file.
+/// `None` for a whole home folder, and for names that a shell could misread.
+fn commands_to_open(path: &Path) -> Option<String> {
+    let plain = |text: &str| {
+        text.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+@".contains(c))
+    };
+    let text = path.to_str().filter(|text| plain(text))?;
+    let up = path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir);
+    let parent = path.parent()?;
+    if up || parent.parent().is_none() || parent == Path::new("/home") {
+        return None;
+    }
+    let user = std::env::var("USER")
+        .ok()
+        .filter(|user| !user.is_empty() && plain(user))
+        .unwrap_or_else(|| "wren".to_owned());
+    // The folders on the way there that she cannot pass through yet.
+    let mut way: Vec<&str> = parent
+        .ancestors()
+        .filter(|folder| folder.join(".").metadata().is_err())
+        .filter_map(Path::to_str)
+        .collect();
+    way.reverse();
+    let mut commands = Vec::new();
+    if !way.is_empty() {
+        commands.push(format!("sudo setfacl -m u:{user}:x {}", way.join(" ")));
+    }
+    // The "d:" part is for files that an update puts there later.
+    commands.push(format!(
+        "sudo setfacl -R -m u:{user}:rX,d:u:{user}:rX {text}"
+    ));
+    Some(commands.join("\n"))
 }
 
 fn check_texts(what: &str, why: &str) -> Result<(), String> {
@@ -211,7 +261,7 @@ pub fn remove(queue: &Queue, id: i64) -> Result<bool, String> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{allowed, check_command, check_path, overview, remove};
+    use super::{allowed, check_command, check_path, commands_to_open, overview, remove};
     use crate::agent::load_tools;
     use crate::agent::tools::Tools;
     use crate::jobs::queue::Queue;
@@ -339,6 +389,20 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 
+    #[test]
+    fn a_whole_home_folder_or_an_odd_name_gets_no_commands() {
+        for path in [
+            "/",
+            "/root",
+            "/home/me",
+            "/srv/a b",
+            "/srv/x;id",
+            "/srv/x/../y",
+        ] {
+            assert_eq!(commands_to_open(Path::new(path)), None, "{path}");
+        }
+    }
+
     /// Allowing it would change nothing, so the owner has to hear the truth.
     #[cfg(unix)]
     #[test]
@@ -346,15 +410,26 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("closed");
         let closed = dir.join("closed");
-        std::fs::create_dir_all(&closed).expect("create");
+        let inside = closed.join("app");
+        std::fs::create_dir_all(&inside).expect("create");
         let set = |mode| std::fs::set_permissions(&closed, PermissionsExt::from_mode(mode));
         set(0o000).expect("close");
         // Root can open everything.
         if std::fs::read_dir(&closed).is_err() {
             let tools = Tools::load(&dir.join("data"), Vec::new());
-            let path = closed.to_str().expect("text");
-            let error = check_path(&dir.join("data"), &tools, path, "why").expect_err("closed");
-            assert!(error.contains("on the server first"), "{error}");
+            let (closed, inside) = (closed.to_str().expect("text"), inside.display());
+            let ask = |path: &str| {
+                check_path(&dir.join("data"), &tools, path, "why").expect_err("closed")
+            };
+            let error = ask(&inside.to_string());
+            // Only the folder that is closed, not those above it.
+            assert!(
+                error.contains(&format!(":x {closed}\nsudo setfacl -R")),
+                "{error}"
+            );
+            assert!(error.ends_with(&format!(":rX {inside}")), "{error}");
+            let error = ask(&format!("{inside}/.env"));
+            assert!(!error.contains("setfacl"), "{error}");
         }
         set(0o700).expect("open");
         std::fs::remove_dir_all(&dir).expect("clean up");
