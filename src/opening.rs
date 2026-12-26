@@ -42,6 +42,13 @@ const FAILED: &str = "failed";
 /// It was closed again.
 const SHUT: &str = "shut";
 
+/// Where a version is found without starting the program.
+pub const VERSIONS: &str = "For a version, list its folder and read what was written when it was \
+    installed or released, such as install-stamp.json, version.txt or a _version.py, and \
+    pyproject.toml or package.json. A version such as 0.0.0 is a placeholder and never the \
+    answer: go on to the next file. When files differ, prefer what the installation wrote, and \
+    say which file it is from";
+
 /// Runs a command, or pretends to in the tests.
 type Run<'a> = &'a dyn Fn(&[&str]) -> Result<String, String>;
 
@@ -58,9 +65,26 @@ pub fn offers(data_dir: &Path, path: &Path) -> bool {
 /// The folders in which an approval opens what she asks for. None when the
 /// owner has not set that up.
 pub fn named(data_dir: &Path) -> Vec<PathBuf> {
-    let is_on =
-        is_watched(data_dir) && run_command(&["systemctl", "is-active", WAITS_FOR_REQUEST]).is_ok();
-    if is_on { folders() } else { Vec::new() }
+    if is_on(data_dir) {
+        folders()
+    } else {
+        Vec::new()
+    }
+}
+
+fn is_on(data_dir: &Path) -> bool {
+    is_watched(data_dir) && run_command(&["systemctl", "is-active", WAITS_FOR_REQUEST]).is_ok()
+}
+
+/// Why an approval cannot open a folder that `named` does not have.
+pub fn why_not(data_dir: &Path) -> String {
+    if is_on(data_dir) {
+        format!("Its folder is not in {FOLDERS}, so an approval in the chat cannot open it")
+    } else {
+        "Opening folders from the chat is not turned on, on this server. The owner does that \
+         once, with section 12 of docs/DEPLOY.md"
+            .to_owned()
+    }
 }
 
 /// Tells the model about these folders. It could not find them by itself.
@@ -82,8 +106,7 @@ fn describe(folders: &[PathBuf]) -> String {
          when the server keeps it closed:\n{}\n\
          When a question is about something that one of them seems to belong to, go by it at once. \
          Do not ask the owner for a path or for output. A program of another user cannot be \
-         started, but files tell much of the same: for a version, look into pyproject.toml, \
-         package.json or the like in its folder.",
+         started, but files tell much of the same. {VERSIONS}",
         list.join("\n")
     )
 }
@@ -477,6 +500,7 @@ mod tests {
         assert_eq!(describe(&[]), "");
         let said = describe(&[PathBuf::from("/home/me/app")]);
         assert!(said.contains("\n- /home/me/app\n"), "{said}");
+        assert!(said.contains("0.0.0 is a placeholder"), "{said}");
     }
 
     #[test]
