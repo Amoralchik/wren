@@ -403,6 +403,28 @@ fn release_note(body: &str, world: &Mutex<World>) -> Value {
     json!({"choices": [{"message": message}]})
 }
 
+/// Tries the command, and asks for it when it is refused.
+fn version_check(body: &str) -> Value {
+    let request: Value = serde_json::from_str(body).expect("json");
+    let last = request["messages"].as_array().and_then(|all| all.last());
+    let last = last.expect("a message");
+    let call = |name: &str, arguments: Value| {
+        json!({"role": "assistant", "content": null, "tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": name, "arguments": arguments.to_string()},
+        }]})
+    };
+    let message = match last["content"].as_str().filter(|_| last["role"] == "tool") {
+        None => call("shell", json!({"command": "git --version"})),
+        Some(result) if result.contains("not on the owner's safe list") => call(
+            "propose_access",
+            json!({"command": "git --version", "why": "It shows the version."}),
+        ),
+        Some(result) => json!({"role": "assistant", "content": format!("I got: {result}")}),
+    };
+    json!({"choices": [{"message": message}]})
+}
+
 fn model(body: &str, world: &Mutex<World>) -> Value {
     if body.contains("You look after the memory") {
         return reflection(body);
@@ -421,6 +443,9 @@ fn model(body: &str, world: &Mutex<World>) -> Value {
     }
     if body.contains("check the backups") {
         return backup_check(body);
+    }
+    if body.contains("the version of git") {
+        return version_check(body);
     }
     world.lock().expect("lock").model_calls += 1;
     while world.lock().expect("lock").model_hangs {
@@ -1203,6 +1228,42 @@ fn each_merge_brings_one_release_note() {
     drop(database);
     std::fs::remove_dir_all(&data_dir).expect("clean up");
     std::fs::remove_dir_all(&server.0).expect("clean up");
+}
+
+#[test]
+fn a_command_can_be_allowed_from_the_chat() {
+    let data_dir = temp_data_dir("access");
+    let fake = Fake::start();
+    let daemon = fake.daemon(&data_dir);
+    let said = |text: &'static str| {
+        move |world: &World| world.sent.iter().any(|(_, body)| body.contains(text))
+    };
+    fake.message(1, OWNER, "can you check the version of git?");
+    fake.wait_for(
+        "the request",
+        said("Shall I be allowed to run this command?"),
+    );
+    fake.wait_for("the answer", said("It is not allowed yet"));
+    fake.change(|world| {
+        assert!(!said("git version")(world), "it ran without approval");
+        world.updates.push(json!({
+            "update_id": 2,
+            "callback_query": {
+                "id": "2", "from": {"id": OWNER}, "data": "memory 1 yes",
+                "message": {"message_id": 77, "chat": {"id": OWNER}, "text": "?"},
+            },
+        }));
+    });
+    fake.wait_for("the approval", said("/disallow 1 takes this back"));
+    fake.message(3, OWNER, "and now the version of git?");
+    fake.wait_for("the version", said("git version"));
+    fake.message(4, OWNER, "/allowed");
+    fake.wait_for("the list", said("1. command: git --version"));
+    fake.message(5, OWNER, "/disallow 1");
+    fake.wait_for("the end", said("1 is no longer allowed."));
+
+    drop(daemon);
+    std::fs::remove_dir_all(&data_dir).expect("clean up");
 }
 
 #[test]

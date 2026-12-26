@@ -29,6 +29,17 @@ sudo install -m 644 docs/wren.service /etc/systemd/system/wren.service
 
 `safe-commands.txt` lists the commands she may run, and `safe-folders.txt` the folders she may read. Without them she can do neither. Both stay owned by root, so she can read them but not write to them. Edit them to taste; changes apply to the next job.
 
+You can also allow more from the chat. Ask her for something she may not do, such as "check the version of hermes", and she suggests the exact command or the folder, with buttons. What you approve is kept in her database, and your two lists stay as they are. `/allowed` shows it, and `/disallow 12` takes number 12 back. She cannot judge whether a command is harmless, so approve only what you know changes nothing.
+
+This does not open what the server keeps closed to her user. She says so when a program or folder is out of her reach, such as one in the home folder of another user. To let her read one folder there, with everything in it:
+
+```bash
+sudo setfacl -m u:wren:x /home/ubuntu /home/ubuntu/.hermes
+sudo setfacl -R -m u:wren:rX /home/ubuntu/.hermes/hermes-agent
+```
+
+Check first that no keys are in there.
+
 **Coming from a version without `safe-folders.txt`?** Add it, or she can read no files. In `safe-commands.txt`, a line no longer allows options after it: write out those you need, or end the line with ` *`. The example file explains when that is safe.
 
 Two things need a word from you before she can see them:
@@ -148,7 +159,7 @@ Add these lines to `safe-commands.txt`:
 =git -C /var/lib/wren/repos/myapp.git log main --first-parent -n 20 --stat
 ```
 
-Then ask her, with the commands, since she cannot see the list:
+Or let her suggest them one by one, and approve each. Then ask her, with the commands, since she cannot see the list:
 
 > When something is merged to main of myapp, write a release note. Check with `git ls-remote https://github.com/me/myapp refs/heads/main`. Then run `git -C /var/lib/wren/repos/myapp.git fetch` and `git -C /var/lib/wren/repos/myapp.git log main --first-parent -n 20 --stat`.
 

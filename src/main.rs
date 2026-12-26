@@ -1,6 +1,7 @@
 //! Wren: a tiny personal agent that lives on one VPS and works for one person.
 //! See `docs/PLAN.md`.
 
+mod access;
 mod agent;
 mod backup;
 mod changes;

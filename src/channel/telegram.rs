@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::access;
 use crate::agent::truncate;
 use crate::jobs::queue::{
     DONE, FAILED, Job, Kind, Queue, RUNNING, Replied, Watched, after_command, duration,
@@ -71,6 +72,8 @@ const HELP: &str = "Send me a question about the server and I will look into it 
     /unwatch <number> - stop watching it\n\
     /triggers - what I do by myself when something happens. Just ask me to set one up\n\
     /untrigger <number> - stop doing it\n\
+    /allowed - commands and folders you allowed me here. Just ask me to use a new one\n\
+    /disallow <number> - take that back\n\
     /review - look over the server now, and suggest improvements\n\
     /memory - what I remember\n\
     /skills - tasks I have saved steps for. /skill <name> shows them\n\
@@ -218,6 +221,8 @@ enum Action<'a> {
     Unwatch(&'a str),
     Triggers,
     Untrigger(&'a str),
+    Allowed,
+    Disallow(&'a str),
     NotText,
     Job(Kind, &'a str),
 }
@@ -241,12 +246,14 @@ fn action(owner_id: i64, message: &Incoming) -> Action<'_> {
         Some("/update") => Action::Update,
         Some("/watches") => Action::Watches,
         Some("/triggers") => Action::Triggers,
+        Some("/allowed") => Action::Allowed,
         Some("/memory") => Action::Memory,
         Some("/skills" | "/skill") => Action::Skills,
         Some(text) if let Some(name) = after_command(text, "/skill") => Action::Skill(name),
         Some(text) if let Some(rest) = after_command(text, "/watch") => Action::Watch(rest),
         Some(text) if let Some(rest) = after_command(text, "/unwatch") => Action::Unwatch(rest),
         Some(text) if let Some(rest) = after_command(text, "/untrigger") => Action::Untrigger(rest),
+        Some(text) if let Some(rest) = after_command(text, "/disallow") => Action::Disallow(rest),
         Some(text) => match Kind::of_message(text) {
             (_, "") => Action::Help,
             (kind, request) => Action::Job(kind, request),
@@ -380,6 +387,11 @@ impl Telegram {
             Action::Untrigger(id) => match id.parse() {
                 Ok(id) if triggers::remove(queue, id)? => format!("Trigger {id} removed."),
                 _ => "There is no such trigger. /triggers shows their numbers.".to_owned(),
+            },
+            Action::Allowed => access::overview(queue)?,
+            Action::Disallow(id) => match id.parse() {
+                Ok(id) if access::remove(queue, id)? => format!("{id} is no longer allowed."),
+                _ => "I have no such permission. /allowed shows their numbers.".to_owned(),
             },
             Action::Memory => memory::overview(&self.data_dir),
             Action::Skills => skills::overview(&self.data_dir),
@@ -1078,6 +1090,8 @@ mod tests {
             (Some("/unwatch 3"), Action::Unwatch("3")),
             (Some("/triggers"), Action::Triggers),
             (Some("/untrigger 3"), Action::Untrigger("3")),
+            (Some("/allowed"), Action::Allowed),
+            (Some("/disallow 3"), Action::Disallow("3")),
             (Some("/investigate"), Action::Help),
             (
                 Some("/investigate the disk"),

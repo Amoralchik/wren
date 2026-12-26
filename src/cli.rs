@@ -9,8 +9,8 @@ use std::time::Duration;
 use crate::jobs::queue::{DONE, FAILED, Job, Kind, Queue};
 use crate::jobs::worker;
 use crate::{
-    backup, daemon, memory, notices, review, skills, spending, suggestions, triggers, ui, update,
-    watches,
+    access, backup, daemon, memory, notices, review, skills, spending, suggestions, triggers, ui,
+    update, watches,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -28,6 +28,8 @@ const WATCH_USAGE: &str = "use 'watch add <when> <what>', 'watch list' or 'watch
 
 const TRIGGER_USAGE: &str = "use 'trigger list' or 'trigger remove <id>'";
 
+const ALLOWED_USAGE: &str = "use 'allowed list' or 'allowed remove <id>'";
+
 const USAGE: &str = "\
 Usage: wren <COMMAND>
 
@@ -43,9 +45,12 @@ Commands:
   trigger list        Show what she does by herself when something happens.
                       To set one up, ask her for it
   trigger remove <id> Stop doing it
+  allowed list        Show the commands and folders you allowed on top of the safe lists.
+                      To allow one more, ask her for it
+  allowed remove <id> Take that back
   memory show         Show what she remembers, and what she suggests to remember
   memory approve <id>, memory reject <id>
-                      Judge a suggestion: for memory, a skill or a file on the server
+                      Judge a suggestion, of any kind
   memory history      Show what you approved and rejected, and when
   skill list          Show the tasks she has saved steps for
   skill show <name>, skill remove <name>
@@ -98,6 +103,8 @@ enum Command {
     WatchRemove(i64),
     TriggerList,
     TriggerRemove(i64),
+    AllowedList,
+    AllowedRemove(i64),
     JobList,
     JobShow(i64),
     JobRetry(i64),
@@ -140,6 +147,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Command {
             (Some("list"), None) => Command::TriggerList,
             (Some("remove"), Some(Ok(id))) => Command::TriggerRemove(id),
             _ => Command::Invalid(TRIGGER_USAGE.to_owned()),
+        },
+        Some("allowed") => match (args.next().as_deref(), args.next().map(|id| id.parse())) {
+            (Some("list"), None) => Command::AllowedList,
+            (Some("remove"), Some(Ok(id))) => Command::AllowedRemove(id),
+            _ => Command::Invalid(ALLOWED_USAGE.to_owned()),
         },
         Some("memory") => match (args.next().as_deref(), args.next().map(|id| id.parse())) {
             (Some("show"), None) => Command::MemoryShow,
@@ -211,6 +223,8 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
         Command::WatchRemove(id) => watch_remove(id),
         Command::TriggerList => trigger_list(),
         Command::TriggerRemove(id) => trigger_remove(id),
+        Command::AllowedList => allowed_list(),
+        Command::AllowedRemove(id) => allowed_remove(id),
         Command::JobList => job_list(),
         Command::JobShow(id) => job_show(id),
         Command::JobRetry(id) => job_retry(id),
@@ -369,6 +383,19 @@ fn trigger_remove(id: i64) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn allowed_list() -> Result<ExitCode, String> {
+    println!("{}", access::overview(&open_queue()?)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn allowed_remove(id: i64) -> Result<ExitCode, String> {
+    if !access::remove(&open_queue()?, id)? {
+        return Err(format!("there is no permission {id}"));
+    }
+    println!("{id} is no longer allowed");
+    Ok(ExitCode::SUCCESS)
+}
+
 fn job_retry(id: i64) -> Result<ExitCode, String> {
     if !open_queue()?.retry(id)? {
         return Err(format!("there is no failed job {id}"));
@@ -470,7 +497,10 @@ fn job_show(id: i64) -> Result<ExitCode, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, JOB_USAGE, MEMORY_USAGE, SKILL_USAGE, TRIGGER_USAGE, WATCH_USAGE, parse};
+    use super::{
+        ALLOWED_USAGE, Command, JOB_USAGE, MEMORY_USAGE, SKILL_USAGE, TRIGGER_USAGE, WATCH_USAGE,
+        parse,
+    };
 
     fn parse_strs(args: &[&str]) -> Command {
         parse(args.iter().map(|arg| (*arg).to_owned()))
@@ -585,6 +615,16 @@ mod tests {
             Command::TriggerRemove(3)
         );
         assert_eq!(parse_strs(&["trigger", "remove"]), invalid(TRIGGER_USAGE));
+    }
+
+    #[test]
+    fn allowed_commands() {
+        assert_eq!(parse_strs(&["allowed", "list"]), Command::AllowedList);
+        assert_eq!(
+            parse_strs(&["allowed", "remove", "3"]),
+            Command::AllowedRemove(3)
+        );
+        assert_eq!(parse_strs(&["allowed", "add"]), invalid(ALLOWED_USAGE));
     }
 
     #[test]

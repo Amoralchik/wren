@@ -44,7 +44,7 @@ These are my guesses, picked to keep the build small. Change any of them before 
 | Process | One systemd service (or one Docker container) | Restarts on crash, nothing else to operate |
 | Changes to the server | Commands on a safe list run freely. For anything else she proposes, you approve, then she applies | Routine work is never blocked, and risky changes still wait for you |
 
-The safe list is a plain file, `data/safe-commands.txt`, that only you edit. She can ask for a command to be added, but she never changes the file herself. Start it with read-only commands such as service status, logs, disk usage and `git status`, and grow it as trust grows.
+The safe list is a plain file, `data/safe-commands.txt`, that only you edit. She can ask for one more command or folder, and your approval in the chat allows it (phase 16), but she never changes the file herself. Start it with read-only commands such as service status, logs, disk usage and `git status`, and grow it as trust grows.
 
 ## Architecture
 
@@ -95,6 +95,7 @@ wren/
     review.rs       # weekly environment review
     markup.rs       # the simple formatting of her answers
     triggers.rs     # tasks she does when something happens
+    access.rs       # commands and folders the owner allowed in the chat
   tests/
   data/             # gitignored in the code repo
     wren.db
@@ -129,7 +130,7 @@ Rules:
 
 ## Build phases
 
-Fifteen small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
+Sixteen small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
 
 | # | Phase | What gets built | Done when |
 | --- | --- | --- | --- |
@@ -149,6 +150,7 @@ Fifteen small phases, one pull request each, and Wren is usable from phase 1. Do
 | 13 | Quieter watches (added on 2026-12-25) | No model call when a check finds everything as it was, a daily reminder of an open problem, a message when it recovers, a warning at 80% of a spending limit | An unchanged check makes no model call, the first check of a day still does, and a problem brings one reminder a day and one message when it is over |
 | 14 | Triggers (added on 2026-12-26) | A cheap check without the model that starts a job when its result changes, suggested by her and approved by you. Details below | A merge to `main` of a test repository brings one release note, and 50 checks without a merge make no model call |
 | 15 | Live look (added on 2026-12-26) | Her steps in plain words while she works, in Telegram and `wren ui`, answers with simple formatting, time and cost instead of job numbers, a button to try again | A long task shows its steps in one message, and only the answer stays |
+| 16 | Access from the chat (added on 2026-12-26) | She asks for one exact command or one folder that she needs and may not use, with buttons, `/allowed` and `/disallow` | A refused command runs after one press on Approve, and is refused again after `/disallow` |
 
 Phases 0 to 3 are the core. If you stop there you already have a working remote agent. Phases 6 to 8 are what make her yours.
 
