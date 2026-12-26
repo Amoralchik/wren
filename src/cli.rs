@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
+use crate::access::Lasts;
 use crate::jobs::queue::{DONE, FAILED, Job, Kind, Queue};
 use crate::jobs::worker;
 use crate::{
@@ -20,7 +21,7 @@ const LISTED_JOBS: u32 = 20;
 const JOB_USAGE: &str = "use 'job list', 'job show <id>' or 'job retry <id>'";
 
 const MEMORY_USAGE: &str =
-    "use 'memory show', 'memory approve <id>', 'memory reject <id>' or 'memory history'";
+    "use 'memory show', 'memory approve <id> [once]', 'memory reject <id>' or 'memory history'";
 
 const SKILL_USAGE: &str = "use 'skill list', 'skill show <name>' or 'skill remove <name>'";
 
@@ -45,11 +46,12 @@ Commands:
   trigger list        Show what she does by herself when something happens.
                       To set one up, ask her for it
   trigger remove <id> Stop doing it
-  allowed list        Show the commands and folders you allowed on top of the safe lists.
-                      To allow one more, ask her for it
+  allow run <command>, allow read <folder>
+                      Let her use it. Then approve it with 'memory approve'
+  allowed list        Show the commands and folders you allowed on top of the safe lists
   allowed remove <id> Take that back
   memory show         Show what she remembers, and what she suggests to remember
-  memory approve <id>, memory reject <id>
+  memory approve <id> [once], memory reject <id>
                       Judge a suggestion, of any kind
   memory history      Show what you approved and rejected, and when
   skill list          Show the tasks she has saved steps for
@@ -97,12 +99,13 @@ enum Command {
     SkillRemove(String),
     MemoryShow,
     MemoryHistory,
-    MemoryJudge(i64, bool),
+    MemoryJudge(i64, Option<Lasts>),
     WatchAdd(String),
     WatchList,
     WatchRemove(i64),
     TriggerList,
     TriggerRemove(i64),
+    Allow(String),
     AllowedList,
     AllowedRemove(i64),
     JobList,
@@ -153,6 +156,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Command {
             (Some("remove"), Some(Ok(id))) => Command::TriggerRemove(id),
             _ => Command::Invalid(TRIGGER_USAGE.to_owned()),
         },
+        Some("allow") => Command::Allow(args.collect::<Vec<_>>().join(" ")),
         Some("allowed") => match (args.next().as_deref(), args.next().map(|id| id.parse())) {
             (Some("list"), None) => Command::AllowedList,
             (Some("remove"), Some(Ok(id))) => Command::AllowedRemove(id),
@@ -161,8 +165,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Command {
         Some("memory") => match (args.next().as_deref(), args.next().map(|id| id.parse())) {
             (Some("show"), None) => Command::MemoryShow,
             (Some("history"), None) => Command::MemoryHistory,
-            (Some("approve"), Some(Ok(id))) => Command::MemoryJudge(id, true),
-            (Some("reject"), Some(Ok(id))) => Command::MemoryJudge(id, false),
+            (Some("approve"), Some(Ok(id))) => match args.next().as_deref() {
+                None => Command::MemoryJudge(id, Some(Lasts::Always)),
+                Some("once") => Command::MemoryJudge(id, Some(Lasts::Once)),
+                _ => Command::Invalid(MEMORY_USAGE.to_owned()),
+            },
+            (Some("reject"), Some(Ok(id))) => Command::MemoryJudge(id, None),
             _ => Command::Invalid(MEMORY_USAGE.to_owned()),
         },
         Some("skill") => match (args.next().as_deref(), args.next()) {
@@ -228,12 +236,13 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
         Command::SkillRemove(name) => skill_remove(&name),
         Command::MemoryShow => memory_show(),
         Command::MemoryHistory => memory_history(),
-        Command::MemoryJudge(id, approve) => memory_judge(id, approve),
+        Command::MemoryJudge(id, word) => memory_judge(id, word),
         Command::WatchAdd(text) => watch_add(&text),
         Command::WatchList => watch_list(),
         Command::WatchRemove(id) => watch_remove(id),
         Command::TriggerList => trigger_list(),
         Command::TriggerRemove(id) => trigger_remove(id),
+        Command::Allow(what) => allow(&what),
         Command::AllowedList => allowed_list(),
         Command::AllowedRemove(id) => allowed_remove(id),
         Command::JobList => job_list(),
@@ -350,10 +359,10 @@ fn memory_show() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn memory_judge(id: i64, approve: bool) -> Result<ExitCode, String> {
+fn memory_judge(id: i64, word: Option<Lasts>) -> Result<ExitCode, String> {
     println!(
         "{}",
-        suggestions::judge(&open_queue()?, &crate::data_dir(), id, approve)?
+        suggestions::judge_for(&open_queue()?, &crate::data_dir(), id, word)?
     );
     Ok(ExitCode::SUCCESS)
 }
@@ -401,6 +410,16 @@ fn trigger_remove(id: i64) -> Result<ExitCode, String> {
         return Err(format!("there is no trigger {id}"));
     }
     println!("trigger {id} removed");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn allow(what: &str) -> Result<ExitCode, String> {
+    let queue = open_queue()?;
+    println!("{}", access::ask(&queue, &crate::data_dir(), what)?);
+    let waiting = suggestions::overview(&queue)?;
+    if !waiting.is_empty() {
+        println!("\n{waiting}\n\nUse 'memory approve <id>' or 'memory approve <id> once'.");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -519,8 +538,8 @@ fn job_show(id: i64) -> Result<ExitCode, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ALLOWED_USAGE, Command, JOB_USAGE, MEMORY_USAGE, SKILL_USAGE, TRIGGER_USAGE, WATCH_USAGE,
-        parse,
+        ALLOWED_USAGE, Command, JOB_USAGE, Lasts, MEMORY_USAGE, SKILL_USAGE, TRIGGER_USAGE,
+        WATCH_USAGE, parse,
     };
 
     fn parse_strs(args: &[&str]) -> Command {
@@ -585,11 +604,11 @@ mod tests {
         assert_eq!(parse_strs(&["memory", "show"]), Command::MemoryShow);
         assert_eq!(
             parse_strs(&["memory", "approve", "3"]),
-            Command::MemoryJudge(3, true)
+            Command::MemoryJudge(3, Some(Lasts::Always))
         );
         assert_eq!(
             parse_strs(&["memory", "reject", "3"]),
-            Command::MemoryJudge(3, false)
+            Command::MemoryJudge(3, None)
         );
         for wrong in [
             &["memory"][..],

@@ -19,6 +19,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 
+use crate::access::Lasts;
 use crate::jobs::queue::{Chat, Job, Kind as JobKind, Queue, RUNNING, after_command};
 use crate::jobs::steps::{self, Step};
 use crate::settings::{self, FIELDS, Kind};
@@ -423,21 +424,26 @@ impl App {
             // Drawing caps this at the end.
             KeyCode::PageDown => self.memory_scroll += 10,
             KeyCode::PageUp => self.memory_scroll = self.memory_scroll.saturating_sub(10),
-            KeyCode::Char('a') if !ctrl => self.judge(true),
-            KeyCode::Char('x') if !ctrl => self.judge(false),
+            KeyCode::Char('a') if !ctrl => self.judge(Some(Lasts::Always)),
+            KeyCode::Char('o') if !ctrl => self.judge(Some(Lasts::Once)),
+            KeyCode::Char('x') if !ctrl => self.judge(None),
             _ => {}
         }
     }
 
-    fn judge(&mut self, approve: bool) {
+    fn judge(&mut self, word: Option<Lasts>) {
         let Some(suggestion) = self.suggestions.get(self.selected_suggestion) else {
             return;
         };
-        self.notice = Some(suggestions::judge(
+        // Everything else is for good.
+        if word == Some(Lasts::Once) && !suggestion.is_access() {
+            return;
+        }
+        self.notice = Some(suggestions::judge_for(
             &self.queue,
             &self.data_dir,
             suggestion.id,
-            approve,
+            word,
         ));
         if let Err(error) = self.reload() {
             self.notice = Some(Err(error));

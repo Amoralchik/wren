@@ -52,8 +52,24 @@ pub struct Tools {
     safe_commands: Vec<SafeCommand>,
     /// The real paths of the folders and files she may read.
     safe_folders: Vec<PathBuf>,
+    /// What the owner allowed for one job or one conversation only.
+    temporary: Vec<Temporary>,
     /// Wren's own secret values, blanked out of everything the tools return.
     secrets: Vec<String>,
+}
+
+/// A permission that ends by itself.
+struct Temporary {
+    id: i64,
+    /// For one job only, and not for a conversation.
+    once: bool,
+    /// Holds this one permission.
+    allows: Allows,
+}
+
+enum Allows {
+    Command(Vec<String>),
+    Path(PathBuf),
 }
 
 /// One line of the safe list, split into words.
@@ -83,29 +99,56 @@ impl Tools {
         Self {
             safe_commands: parse_safe_list(&list(SAFE_COMMANDS)),
             safe_folders: parse_safe_folders(&list(SAFE_FOLDERS)),
+            temporary: Vec::new(),
             secrets,
         }
     }
 
     /// Adds what the owner allowed by approving a suggestion.
     pub fn allow(&mut self, target: &Target) {
-        match target {
+        match allows(target) {
             // Never read as a line of the list: a "*" in it is just a "*".
-            Target::Command(command) => self.safe_commands.push(SafeCommand {
-                words: command.split_whitespace().map(str::to_owned).collect(),
+            Some(Allows::Command(words)) => self.safe_commands.push(SafeCommand {
+                words,
                 extra: Extra::Nothing,
             }),
-            Target::Path(path) => {
-                // When it leads somewhere else by now, that was not approved.
-                let real = Path::new(path).canonicalize();
-                if let Ok(real) = real
-                    && shown_path(&real) == *path
-                {
-                    self.safe_folders.push(real);
-                }
-            }
-            _ => {}
+            Some(Allows::Path(real)) => self.safe_folders.push(real),
+            None => {}
         }
+    }
+
+    /// Adds what the owner allowed for this job, or for its conversation.
+    pub fn allow_for_now(&mut self, id: i64, once: bool, target: &Target) {
+        if let Some(allows) = allows(target) {
+            self.temporary.push(Temporary { id, once, allows });
+        }
+    }
+
+    /// The one-time permission that a tool call would use up, if it needs one.
+    pub fn uses_up(&self, name: &str, arguments: &str) -> Option<i64> {
+        let fits: Vec<&Temporary> = match name {
+            "shell" => {
+                let command = string_argument(arguments, "command").ok()?;
+                let words = plain_words(&command).ok()?;
+                if self.is_listed(&words) {
+                    return None;
+                }
+                self.temporary.iter().filter(|t| t.runs(&words)).collect()
+            }
+            "read_file" => {
+                let path = string_argument(arguments, "path").ok()?;
+                let real = Path::new(&path).canonicalize().ok()?;
+                if self.safe_folders.iter().any(|safe| real.starts_with(safe)) {
+                    return None;
+                }
+                self.temporary.iter().filter(|t| t.reads(&real)).collect()
+            }
+            _ => return None,
+        };
+        if fits.iter().any(|temporary| !temporary.once) {
+            return None;
+        }
+        fits.first().map(|temporary| temporary.id)
     }
 
     pub fn specs() -> Vec<ToolSpec> {
@@ -310,6 +353,12 @@ impl Tools {
     /// compare and to show. Anything but a clean, whole result is an error:
     /// it must not pass for something new.
     pub fn check(&self, command: &str) -> Result<String, String> {
+        let words = plain_words(command)?;
+        if self.is_safe(&words) && !self.is_listed(&words) {
+            return Err(format!(
+                "'{command}' is allowed for a while only, and a trigger needs it always"
+            ));
+        }
         let ran = self.start(command)?;
         if !ran.status.is_some_and(|status| status.success()) || !ran.complete {
             let said = self.presentable(ran.text());
@@ -360,9 +409,15 @@ impl Tools {
     /// Whether a real path is in a folder the owner allows.
     pub fn may_read(&self, real: &Path) -> bool {
         self.safe_folders.iter().any(|safe| real.starts_with(safe))
+            || self.temporary.iter().any(|temporary| temporary.reads(real))
     }
 
     pub fn is_safe(&self, words: &[&str]) -> bool {
+        self.is_listed(words) || self.temporary.iter().any(|temporary| temporary.runs(words))
+    }
+
+    /// Whether a command is allowed for good.
+    fn is_listed(&self, words: &[&str]) -> bool {
         !words.is_empty()
             && self.safe_commands.iter().any(|safe| {
                 let Some((start, extra)) = words.split_at_checked(safe.words.len()) else {
@@ -375,6 +430,30 @@ impl Tools {
                 };
                 extra_fits && safe.words == start
             })
+    }
+}
+
+impl Temporary {
+    fn runs(&self, words: &[&str]) -> bool {
+        matches!(&self.allows, Allows::Command(allowed) if allowed == words)
+    }
+
+    fn reads(&self, real: &Path) -> bool {
+        matches!(&self.allows, Allows::Path(allowed) if real.starts_with(allowed))
+    }
+}
+
+fn allows(target: &Target) -> Option<Allows> {
+    match target {
+        Target::Command(command) => Some(Allows::Command(
+            command.split_whitespace().map(str::to_owned).collect(),
+        )),
+        Target::Path(path) => {
+            // When it leads somewhere else by now, that was not approved.
+            let real = Path::new(path).canonicalize().ok()?;
+            (shown_path(&real) == *path).then_some(Allows::Path(real))
+        }
+        _ => None,
     }
 }
 
@@ -673,6 +752,7 @@ mod tests {
                 std::env::temp_dir().display(),
                 env!("CARGO_MANIFEST_DIR")
             )),
+            temporary: Vec::new(),
             secrets: vec!["s3cret-key".to_owned()],
         })
     }

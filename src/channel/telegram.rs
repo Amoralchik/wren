@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::access;
+use crate::access::{self, Lasts};
 use crate::agent::truncate;
 use crate::jobs::queue::{
     DONE, FAILED, Job, Kind, Queue, RUNNING, Replied, Watched, after_command, duration,
@@ -57,6 +57,8 @@ const MAX_NOTE_CHARS: usize = 500;
 const STATUS_JOBS: u32 = 5;
 const APPROVE: &str = "yes";
 const REJECT: &str = "no";
+const ONCE: &str = "once";
+const CHAT: &str = "chat";
 const RETRY: &str = "retry ";
 
 /// How much of an answer that went as a file is quoted.
@@ -72,7 +74,8 @@ const HELP: &str = "Send me a question about the server and I will look into it 
     /unwatch <number> - stop watching it\n\
     /triggers - what I do by myself when something happens. Just ask me to set one up\n\
     /untrigger <number> - stop doing it\n\
-    /allowed - commands and folders you allowed me here. Just ask me to use a new one\n\
+    /allow run <command>, /allow read <folder> - let me use it. I ask you for how long\n\
+    /allowed - commands and folders you allowed me here\n\
     /disallow <number> - take that back\n\
     /review - look over the server now, and suggest improvements\n\
     /memory - what I remember\n\
@@ -221,6 +224,7 @@ enum Action<'a> {
     Unwatch(&'a str),
     Triggers,
     Untrigger(&'a str),
+    Allow(&'a str),
     Allowed,
     Disallow(&'a str),
     NotText,
@@ -253,6 +257,7 @@ fn action(owner_id: i64, message: &Incoming) -> Action<'_> {
         Some(text) if let Some(rest) = after_command(text, "/watch") => Action::Watch(rest),
         Some(text) if let Some(rest) = after_command(text, "/unwatch") => Action::Unwatch(rest),
         Some(text) if let Some(rest) = after_command(text, "/untrigger") => Action::Untrigger(rest),
+        Some(text) if let Some(rest) = after_command(text, "/allow") => Action::Allow(rest),
         Some(text) if let Some(rest) = after_command(text, "/disallow") => Action::Disallow(rest),
         Some(text) => match Kind::of_message(text) {
             (_, "") => Action::Help,
@@ -388,6 +393,7 @@ impl Telegram {
                 Ok(id) if triggers::remove(queue, id)? => format!("Trigger {id} removed."),
                 _ => "There is no such trigger. /triggers shows their numbers.".to_owned(),
             },
+            Action::Allow(what) => access::ask(queue, &self.data_dir, what)?,
             Action::Allowed => access::overview(queue)?,
             Action::Disallow(id) => match id.parse() {
                 Ok(id) if access::remove(queue, &self.data_dir, id)? => {
@@ -548,15 +554,21 @@ impl Telegram {
                 let data = format!("memory {} {verdict}", suggestion.id);
                 json!({"text": text, "callback_data": data})
             };
-            let (question, details) = (suggestion.question(), suggestion.details());
+            let (question, mut details) = (suggestion.question(), suggestion.details());
+            let mut buttons = vec![vec![button("Approve", APPROVE), button("Reject", REJECT)]];
+            if suggestion.is_access() {
+                details.push_str("\n\nFor how long?");
+                buttons = vec![
+                    vec![button("Once", ONCE), button("This conversation", CHAT)],
+                    vec![button("Always", APPROVE), button("No", REJECT)],
+                ];
+            }
             let whole = Whole {
                 text: &format!("{question}\n\n{details}"),
                 file_name: &format!("suggestion-{}.md", suggestion.id),
                 content: &details,
                 caption: &format!("{question}\nIt is long, so all of it is in the file."),
-                buttons: Some(json!({"inline_keyboard": [
-                    [button("Approve", APPROVE), button("Reject", REJECT)],
-                ]})),
+                buttons: Some(json!({"inline_keyboard": buttons})),
                 html: None,
             };
             self.send_whole(None, &whole)
@@ -582,7 +594,7 @@ impl Telegram {
             return;
         }
         let said = match press.data.as_deref().and_then(read_press) {
-            Some((id, approve)) => match suggestions::judge(queue, &self.data_dir, id, approve) {
+            Some((id, word)) => match suggestions::judge_for(queue, &self.data_dir, id, word) {
                 Ok(said) => said,
                 // Keeps the buttons, since the suggestion still waits.
                 Err(error) => {
@@ -964,15 +976,18 @@ fn how_it_went(job: &Job) -> String {
     }
 }
 
-/// Reads a button's data back: the suggestion, and whether to approve it.
-fn read_press(data: &str) -> Option<(i64, bool)> {
+/// Reads a button's data back: the suggestion, and for how long to approve it,
+/// if at all.
+fn read_press(data: &str) -> Option<(i64, Option<Lasts>)> {
     let (id, verdict) = data.strip_prefix("memory ")?.split_once(' ')?;
-    let approve = match verdict {
-        APPROVE => true,
-        REJECT => false,
+    let word = match verdict {
+        APPROVE => Some(Lasts::Always),
+        ONCE => Some(Lasts::Once),
+        CHAT => Some(Lasts::Chat),
+        REJECT => None,
         _ => return None,
     };
-    Some((id.parse().ok()?, approve))
+    Some((id.parse().ok()?, word))
 }
 
 fn status(jobs: &[Job]) -> String {
@@ -1024,7 +1039,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Action, CUT, Incoming, Kind, action, fit, multipart, read_press, units, with_outcome,
+        Action, CUT, Incoming, Kind, Lasts, action, fit, multipart, read_press, units, with_outcome,
     };
 
     const OWNER: i64 = 42;
@@ -1093,6 +1108,10 @@ mod tests {
             (Some("/triggers"), Action::Triggers),
             (Some("/untrigger 3"), Action::Untrigger("3")),
             (Some("/allowed"), Action::Allowed),
+            (
+                Some("/allow run git --version"),
+                Action::Allow("run git --version"),
+            ),
             (Some("/disallow 3"), Action::Disallow("3")),
             (Some("/investigate"), Action::Help),
             (
@@ -1132,8 +1151,10 @@ mod tests {
 
     #[test]
     fn button_data() {
-        assert_eq!(read_press("memory 12 yes"), Some((12, true)));
-        assert_eq!(read_press("memory 12 no"), Some((12, false)));
+        assert_eq!(read_press("memory 12 yes"), Some((12, Some(Lasts::Always))));
+        assert_eq!(read_press("memory 12 once"), Some((12, Some(Lasts::Once))));
+        assert_eq!(read_press("memory 12 chat"), Some((12, Some(Lasts::Chat))));
+        assert_eq!(read_press("memory 12 no"), Some((12, None)));
         for data in ["", "memory 12", "memory x yes", "memory 12 maybe", "12 yes"] {
             assert_eq!(read_press(data), None, "{data}");
         }

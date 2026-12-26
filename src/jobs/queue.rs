@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 /// What changed after phase 2, in order. `PRAGMA user_version` counts how
 /// many of them a database already has.
-const UPGRADES: [&str; 14] = [
+const UPGRADES: [&str; 15] = [
     // Jobs that came in as a Telegram message.
     "ALTER TABLE jobs ADD COLUMN message_id INTEGER;
      ALTER TABLE jobs ADD COLUMN delivered_at INTEGER;",
@@ -135,6 +135,11 @@ const UPGRADES: [&str; 14] = [
     // messages hold the result of which job.
     "ALTER TABLE jobs ADD COLUMN progress_message INTEGER;
      CREATE TABLE results (message_id INTEGER PRIMARY KEY, job INTEGER NOT NULL);",
+    // How long a permission lasts: NULL is always, `once` is for the job in
+    // `used_by`, and `chat` is for the conversation in `chat`.
+    "ALTER TABLE suggestions ADD COLUMN lasts TEXT;
+     ALTER TABLE suggestions ADD COLUMN used_by INTEGER;
+     ALTER TABLE suggestions ADD COLUMN chat INTEGER;",
 ];
 
 /// How much of a chat the model gets to see again.
@@ -665,7 +670,7 @@ impl Queue {
 
     /// The conversation that a Telegram message goes on with. One with
     /// unfinished work is never over, however long that takes.
-    fn open_conversation(&self) -> Result<Option<i64>, String> {
+    pub fn open_conversation(&self) -> Result<Option<i64>, String> {
         self.conn
             .query_row(
                 "SELECT chat FROM (

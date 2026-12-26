@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::params;
 
-use crate::agent::tools::{SAFE_COMMANDS, SAFE_FOLDERS, Tools, is_secret_file, plain_words};
+use crate::agent;
+use crate::agent::tools::{
+    SAFE_COMMANDS, SAFE_FOLDERS, Tools, is_secret_file, plain_words, string_argument,
+};
 use crate::changes::{is_hidden, shown_path};
 use crate::jobs::queue::{Queue, db};
 use crate::memory::looks_secret;
@@ -18,11 +21,71 @@ use crate::notices;
 use crate::opening;
 use crate::suggestions::{self, Target};
 
+/// What the owner sends to give a permission.
+pub const ALLOW_USAGE: &str = "Send me /allow run <command>, such as /allow run git --version, \
+    or /allow read <folder or file>, such as /allow read /srv/myapp.";
+
+/// Something that is allowed for a while only is dropped when it was not used
+/// for this long.
+const UNUSED_SECONDS: i64 = 24 * 60 * 60;
+
+/// How long a permission lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lasts {
+    /// For one job, the first that needs it.
+    Once,
+    /// Until the conversation in Telegram ends.
+    Chat,
+    Always,
+}
+
+impl Lasts {
+    /// How it is stored.
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Once => Some("once"),
+            Self::Chat => Some("chat"),
+            Self::Always => None,
+        }
+    }
+
+    fn of(stored: Option<&str>) -> Self {
+        match stored {
+            None => Self::Always,
+            Some("chat") => Self::Chat,
+            Some(_) => Self::Once,
+        }
+    }
+
+    pub fn in_words(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Chat => "for this conversation",
+            Self::Always => "always",
+        }
+    }
+}
+
+/// Something that the owner allowed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Allowed {
+    pub id: i64,
+    pub target: Target,
+    pub lasts: Lasts,
+    /// See `opening`.
+    base: Option<String>,
+}
+
 /// Short enough for the owner to see all of it in one message.
 const MAX_CHARS: usize = 500;
 
 /// Checks a command she wants to be allowed. Returns it as it will be stored.
-pub fn check_command(tools: &Tools, command: &str, why: &str) -> Result<String, String> {
+pub fn check_command(
+    data_dir: &Path,
+    tools: &Tools,
+    command: &str,
+    why: &str,
+) -> Result<String, String> {
     check_texts(command, why)?;
     let words = plain_words(command)?;
     let Some(name) = words.first() else {
@@ -38,15 +101,7 @@ pub fn check_command(tools: &Tools, command: &str, why: &str) -> Result<String, 
     if words.iter().any(|word| is_secret_file(Path::new(word))) {
         return Err("it names what looks like a secret or key file".to_owned());
     }
-    let program = find_program(name).ok_or_else(|| {
-        format!(
-            "Wren's own user on the server cannot start a program '{name}', so allowing it would \
-             not help. It is probably installed for another user only. If a file tells the same, \
-             such as pyproject.toml or package.json for a version, suggest its folder as `path` \
-             instead. Otherwise ask the owner to run this themselves and send you the \
-             output:\n{command}"
-        )
-    })?;
+    let program = find_program(name).ok_or_else(|| no_program(data_dir, tools, name, &command))?;
     // With her own commands she could approve what she suggests.
     let own = std::env::current_exe().and_then(|own| own.canonicalize());
     if own.is_ok_and(|own| own == program) {
@@ -98,10 +153,9 @@ pub fn check_path(
         ErrorKind::PermissionDenied => match commands_to_open(asked) {
             Some(commands) => format!(
                 "the server itself does not let Wren's user open '{path}', so the owner has to \
-                 open it there first. Give them these commands exactly as they are, to paste on \
-                 the server. Say that they let you read everything in there, so it must hold no \
-                 keys, and that they should ask you again afterwards. To do this with one press \
-                 next time, they can set up section 12 of docs/DEPLOY.md once:\n{commands}"
+                 open it there first, by pasting the commands below on the server. They let Wren \
+                 read everything in there, so it must hold no keys. Then ask again. Once section \
+                 12 of docs/DEPLOY.md is set up, a press on a button does this:\n{commands}"
             ),
             None => format!(
                 "the server itself does not let Wren's user open '{path}'. Suggest only the \
@@ -245,27 +299,181 @@ pub fn details(target: &Target, why: &str, closed: bool) -> String {
     }
 }
 
+/// Why a program cannot be allowed, and what can be instead. For the model
+/// and for the owner alike.
+fn no_program(data_dir: &Path, tools: &Tools, name: &str, command: &str) -> String {
+    let because = format!(
+        "Wren's own user on the server cannot start '{name}', so allowing it would not help. It \
+         is probably installed for another user only"
+    );
+    let folders = opening::named(data_dir);
+    let Some(folder) = folder_of(name, &folders) else {
+        return format!(
+            "{because}. A file may tell the same, such as pyproject.toml or package.json in its \
+             folder for a version. Otherwise the owner can run it themselves: {command}"
+        );
+    };
+    let shown = shown_path(folder);
+    if tools.may_read(folder) {
+        format!(
+            "{because}. Its folder {shown} may be read already: look there now, for a version in \
+             pyproject.toml or package.json"
+        )
+    } else {
+        format!(
+            "{because}. Its folder can be read instead, where pyproject.toml or package.json \
+             tells the version. To allow that, the owner sends this line in the chat:\n\
+             /allow read {shown}"
+        )
+    }
+}
+
+/// The named folder that a program seems to belong to: `.hermes/app` for
+/// `hermes`.
+fn folder_of<'a>(program: &str, folders: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    let name = Path::new(program).file_stem()?.to_str()?.to_lowercase();
+    folders.iter().find(|folder| {
+        name.len() >= 3
+            && folder.components().any(|part| {
+                part.as_os_str()
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .contains(&name)
+            })
+    })
+}
+
+/// After a tool refused something: the line with which the owner can allow
+/// it, or why they cannot. `None` when it failed for another reason.
+pub fn way_to_allow(data_dir: &Path, tools: &Tools, name: &str, arguments: &str) -> Option<String> {
+    let line = match name {
+        "shell" => {
+            let command = string_argument(arguments, "command").ok()?;
+            if tools.is_safe(&plain_words(&command).ok()?) {
+                return None;
+            }
+            check_command(data_dir, tools, &command, "-").map(|command| format!("run {command}"))
+        }
+        "read_file" => {
+            let path = string_argument(arguments, "path").ok()?;
+            let real = Path::new(&path).canonicalize();
+            if real.is_ok_and(|real| tools.may_read(&real) && std::fs::File::open(real).is_ok()) {
+                return None;
+            }
+            check_path(data_dir, tools, &path, "-").map(|(path, _)| format!("read {path}"))
+        }
+        _ => return None,
+    };
+    Some(match line {
+        Ok(line) => format!("To allow it, the owner sends this line in the chat:\n/allow {line}"),
+        Err(why) => format!("About allowing it: {why}"),
+    })
+}
+
+/// Carries out `/allow` from the owner: puts the question to them for how
+/// long. No model is involved. Returns the answer.
+pub fn ask(queue: &Queue, data_dir: &Path, text: &str) -> Result<String, String> {
+    // As it may be copied from a message of hers.
+    let text = text.trim_matches(|c: char| c == '`' || c.is_whitespace());
+    let target = match text.split_once(char::is_whitespace) {
+        Some(("run", command)) => Target::Command(command.trim().to_owned()),
+        Some(("read", path)) => Target::Path(path.trim().to_owned()),
+        _ => return Ok(ALLOW_USAGE.to_owned()),
+    };
+    // Without what is allowed for a while, which may become for always.
+    let tools = agent::load_tools(data_dir);
+    let why = "You asked for this with /allow.";
+    let asked = suggestions::suggest_access(queue, data_dir, &tools, &target, why);
+    Ok(match asked {
+        Ok(()) => "For how long? Choose in the next message.".to_owned(),
+        Err(error) if error == suggestions::KNOWN => {
+            suggestions::send_again(queue, &target)?;
+            "I asked you about this before. Here it is again.".to_owned()
+        }
+        Err(error) => format!("That does not work: {error}"),
+    })
+}
+
 /// What the owner allowed this way, with the number of each.
-pub fn allowed(queue: &Queue) -> Result<Vec<(i64, Target)>, String> {
-    let approved = suggestions::approved(queue)?;
-    Ok(approved
-        .into_iter()
-        .filter(|(_, target)| matches!(target, Target::Command(_) | Target::Path(_)))
-        .collect())
+pub fn allowed(queue: &Queue) -> Result<Vec<Allowed>, String> {
+    select(queue, "s.status = 'approved' ORDER BY s.id", &[])
+}
+
+/// What is allowed for a while, and counts for this job.
+pub fn allowed_for(queue: &Queue, job: i64) -> Result<Vec<Allowed>, String> {
+    // Allowed before the conversation had its first question.
+    queue
+        .conn
+        .execute(
+            "UPDATE suggestions SET chat = (SELECT chat FROM jobs WHERE id = ?1)
+             WHERE status = 'approved' AND lasts = 'chat' AND chat IS NULL
+               AND (SELECT message_id FROM jobs WHERE id = ?1) IS NOT NULL",
+            params![job],
+        )
+        .map_err(db)?;
+    select(
+        queue,
+        "s.status = 'approved'
+         AND ((s.lasts = 'once' AND (s.used_by IS NULL OR s.used_by = ?1))
+              OR (s.lasts = 'chat' AND s.chat = (SELECT chat FROM jobs WHERE id = ?1)))
+         ORDER BY s.id",
+        &[&job],
+    )
+}
+
+fn select(
+    queue: &Queue,
+    condition: &str,
+    values: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<Allowed>, String> {
+    let mut statement = queue
+        .conn
+        .prepare(&format!(
+            "SELECT s.id, s.file, s.lasts, s.base FROM suggestions s WHERE {condition}"
+        ))
+        .map_err(db)?;
+    let mut found = statement
+        .query_map(values, |row| {
+            Ok(Allowed {
+                id: row.get(0)?,
+                target: Target::from_label(row.get_ref(1)?.as_str()?),
+                lasts: Lasts::of(row.get::<_, Option<String>>(2)?.as_deref()),
+                base: row.get(3)?,
+            })
+        })
+        .map_err(db)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db)?;
+    found.retain(|one| matches!(one.target, Target::Command(_) | Target::Path(_)));
+    Ok(found)
+}
+
+/// Gives a one-time permission to a job. Returns whether it could still have
+/// it.
+pub fn use_once(queue: &Queue, id: i64, job: i64) -> Result<bool, String> {
+    let used = queue
+        .conn
+        .execute(
+            "UPDATE suggestions SET used_by = ?2
+             WHERE id = ?1 AND status = 'approved' AND (used_by IS NULL OR used_by = ?2)",
+            params![id, job],
+        )
+        .map_err(db)?;
+    Ok(used == 1)
 }
 
 /// The list as text, for the chat and the command line.
 pub fn overview(queue: &Queue) -> Result<String, String> {
     let lines: Vec<String> = allowed(queue)?
         .iter()
-        .map(|(id, target)| format!("{id}. {}", target.label()))
+        .map(|one| {
+            let lasts = one.lasts.in_words();
+            format!("{}. {} ({lasts})", one.id, one.target.label())
+        })
         .collect();
     let lists = format!("{SAFE_COMMANDS} and {SAFE_FOLDERS} on the server");
     Ok(if lines.is_empty() {
-        format!(
-            "You have not allowed me anything here yet, so only {lists} count. Ask me for \
-             something I may not do, and I suggest what to allow."
-        )
+        format!("You have not allowed me anything here yet, so only {lists} count. {ALLOW_USAGE}")
     } else {
         format!(
             "You allowed me this, on top of {lists}:\n{}",
@@ -277,42 +485,76 @@ pub fn overview(queue: &Queue) -> Result<String, String> {
 /// Takes a permission back, and closes on the server what was opened there
 /// for it. Returns whether there was one.
 pub fn remove(queue: &Queue, data_dir: &Path, id: i64) -> Result<bool, String> {
-    let removing = queue.writing()?;
-    let allowed = allowed(queue)?;
-    let Some((_, target)) = allowed.iter().find(|(known, _)| *known == id) else {
+    let all = allowed(queue)?;
+    let Some(one) = all.iter().find(|one| one.id == id) else {
         return Ok(false);
     };
-    // The same path can be there twice, when it had to be opened again.
-    removing
+    // The same can be there twice, when it had to be opened again.
+    for same in all.iter().filter(|other| other.target == one.target) {
+        end(queue, same)?;
+    }
+    close(queue, data_dir)?;
+    Ok(true)
+}
+
+/// Ends the permissions whose job or conversation is over.
+pub fn expire(queue: &Queue, data_dir: &Path) -> Result<(), String> {
+    let over = select(
+        queue,
+        "s.status = 'approved' AND s.lasts IS NOT NULL
+         AND ((s.used_by IS NULL AND s.chat IS NULL AND s.judged_at < unixepoch() - ?2)
+              OR EXISTS (SELECT 1 FROM jobs WHERE id = s.used_by AND status IN ('done', 'failed'))
+              OR (s.chat IS NOT NULL AND s.chat IS NOT ?1 AND NOT EXISTS (
+                      SELECT 1 FROM jobs WHERE chat = s.chat AND status IN ('queued', 'running'))))",
+        &[&queue.open_conversation()?, &UNUSED_SECONDS],
+    )?;
+    if over.is_empty() {
+        return Ok(());
+    }
+    for one in &over {
+        end(queue, one)?;
+    }
+    close(queue, data_dir)
+}
+
+fn end(queue: &Queue, one: &Allowed) -> Result<(), String> {
+    let ending = queue.writing()?;
+    ending
         .execute(
             "UPDATE suggestions SET status = 'removed', judged_at = unixepoch()
-             WHERE file = ?1 AND status = 'approved'",
-            params![target.label()],
+             WHERE id = ?1 AND status = 'approved'",
+            params![one.id],
         )
         .map_err(db)?;
-    if let Target::Path(path) = target {
-        for (other, target) in &allowed {
-            if let Target::Path(around) = target
-                && around != path
+    if let Target::Path(path) = &one.target
+        && one.base.as_deref() == Some(opening::OPEN)
+    {
+        for other in allowed(queue)? {
+            if let Target::Path(around) = &other.target
                 && opening::overlap(path, around)
             {
-                opening::reopen_around(queue, *other, around)?;
+                opening::reopen_around(queue, other.id, around)?;
             }
         }
     }
-    removing.commit().map_err(db)?;
+    ending.commit().map_err(db)
+}
+
+fn close(queue: &Queue, data_dir: &Path) -> Result<(), String> {
     // She does not read it from here on, whatever the server does.
     if let Err(error) = opening::request(queue, data_dir) {
         notices::tell(queue, &format!("I {error}. I try again when I restart."))?;
     }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{allowed, check_command, check_path, commands_to_open, overview, remove};
+    use super::{
+        allowed, check_command, check_path, commands_to_open, folder_of, overview, remove,
+    };
     use crate::agent::load_tools;
     use crate::agent::tools::Tools;
     use crate::jobs::queue::Queue;
@@ -420,10 +662,10 @@ mod tests {
             ("cargo \u{202e}x", "invisible"),
             (own.as_str(), "may not run herself"),
         ] {
-            let error = check_command(&tools, command, "why").expect_err(command);
+            let error = check_command(&data, &tools, command, "why").expect_err(command);
             assert!(error.contains(expected), "{command}: {error}");
         }
-        assert!(check_command(&tools, "cargo --version", "").is_err());
+        assert!(check_command(&data, &tools, "cargo --version", "").is_err());
 
         let root = dir.ancestors().last().expect("a root");
         for (path, expected) in [
@@ -439,6 +681,19 @@ mod tests {
             assert!(error.contains(expected), "{path}: {error}");
         }
         std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn a_program_is_matched_with_its_named_folder() {
+        let folders = ["/srv/shop", "/home/me/.hermes/hermes-agent"].map(PathBuf::from);
+        assert_eq!(folder_of("hermes", &folders), Some(&folders[1]));
+        assert_eq!(
+            folder_of("/home/me/bin/hermes", &folders),
+            Some(&folders[1])
+        );
+        for other in ["git", "sh", "me"] {
+            assert_eq!(folder_of(other, &folders), None, "{other}");
+        }
     }
 
     #[test]

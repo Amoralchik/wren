@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::access;
 use crate::agent::Agent;
 use crate::agent::agent_loop::{Outcome, Progress, Purse};
 use crate::backup;
@@ -137,6 +138,7 @@ fn look_after(
                 }
             }
         }
+        access::expire(queue, data_dir)?;
         if let Some(heartbeat) = &mut heartbeat {
             heartbeat.beat(queue, telegram.is_none_or(Telegram::is_connected));
         }

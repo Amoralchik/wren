@@ -36,7 +36,7 @@ const MAX_ERROR_CHARS: usize = 500;
 /// The server keeps it closed, and it is to be opened once approved.
 pub const CLOSED: &str = "closed";
 /// It was opened for her.
-const OPEN: &str = "open";
+pub const OPEN: &str = "open";
 /// It could not be opened, and nothing is left to do.
 const FAILED: &str = "failed";
 /// It was closed again.
@@ -49,10 +49,43 @@ type Run<'a> = &'a dyn Fn(&[&str]) -> Result<String, String>;
 
 /// Whether an approval would open this path. It is checked again by root.
 pub fn offers(data_dir: &Path, path: &Path) -> bool {
-    is_watched(data_dir)
-        && check_name(path).is_ok()
-        && folders().iter().any(|folder| path.starts_with(folder))
-        && run_command(&["systemctl", "is-active", WAITS_FOR_REQUEST]).is_ok()
+    check_name(path).is_ok()
+        && named(data_dir)
+            .iter()
+            .any(|folder| path.starts_with(folder))
+}
+
+/// The folders in which an approval opens what she asks for. None when the
+/// owner has not set that up.
+pub fn named(data_dir: &Path) -> Vec<PathBuf> {
+    let is_on =
+        is_watched(data_dir) && run_command(&["systemctl", "is-active", WAITS_FOR_REQUEST]).is_ok();
+    if is_on { folders() } else { Vec::new() }
+}
+
+/// Tells the model about these folders. It could not find them by itself.
+pub fn for_prompt(data_dir: &Path) -> String {
+    describe(&named(data_dir))
+}
+
+fn describe(folders: &[PathBuf]) -> String {
+    if folders.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = folders
+        .iter()
+        .map(|folder| format!("- {}", shown_path(folder)))
+        .collect();
+    format!(
+        "\n\nThe owner named these folders. When you may not read one of them yet, or something \
+         in it, ask for it with `propose_access` and `path`, and their approval opens it, even \
+         when the server keeps it closed:\n{}\n\
+         When a question is about something that one of them seems to belong to, go by it at once. \
+         Do not ask the owner for a path or for output. A program of another user cannot be \
+         started, but files tell much of the same: for a version, look into pyproject.toml, \
+         package.json or the like in its folder.",
+        list.join("\n")
+    )
 }
 
 /// Asks systemd to carry out what the owner approved or took back.
@@ -128,14 +161,14 @@ pub fn settle(queue: &Queue, what: &str, id: i64, error: &str) -> Result<(), Str
     settling.commit().map_err(db)
 }
 
-/// To be called when a path is taken back: what overlaps with it and is still
-/// allowed has to be opened again after the closing.
+/// To be called when an opened path is taken back: what overlaps with it and is
+/// still allowed has to be opened again after the closing.
 pub fn reopen_around(queue: &Queue, id: i64, path: &str) -> Result<(), String> {
     queue
         .conn
         .execute(
-            "UPDATE suggestions SET base = ?2 WHERE id = ?1 AND base = ?3",
-            params![id, CLOSED, OPEN],
+            "UPDATE suggestions SET base = ?2 WHERE id = ?1",
+            params![id, CLOSED],
         )
         .map(drop)
         .map_err(|error| format!("could not keep '{path}' open: {}", db(error)))
@@ -379,7 +412,7 @@ mod tests {
     use std::cell::RefCell;
     use std::path::{Path, PathBuf};
 
-    use super::{check_name, close, open, pending, settle};
+    use super::{check_name, close, describe, open, pending, settle};
     use crate::access::remove;
     use crate::changes::shown_path;
     use crate::jobs::queue::Queue;
@@ -437,6 +470,13 @@ mod tests {
         settle(&queue, "open", late, "").expect("settles");
         assert_eq!(left(), "close 4 /srv/late\n");
         std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn the_model_hears_of_the_named_folders_only_when_there_are_some() {
+        assert_eq!(describe(&[]), "");
+        let said = describe(&[PathBuf::from("/home/me/app")]);
+        assert!(said.contains("\n- /home/me/app\n"), "{said}");
     }
 
     #[test]
