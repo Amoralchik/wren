@@ -129,7 +129,34 @@ sudo cp /var/lib/wren/changes/<suggestion>.before /srv/myapp/config.toml
 
 If she crashes while writing an approved change, she finishes it when she starts again and tells you. If the file holds something unexpected by then, she leaves it alone and says where both versions are.
 
-## 8. Backups
+## 8. Triggers
+
+A trigger is a task she does each time something happens. You ask for it in the chat, and approve what she suggests. `/triggers` shows them, and `/untrigger 1` removes the first.
+
+A trigger watches the output of one command, which has to be on the safe list, like the commands its task needs. For a release note after each merge to `main`, give her a copy of the repository:
+
+```bash
+sudo -u wren mkdir -p /var/lib/wren/repos
+sudo -u wren git clone --mirror https://github.com/me/myapp /var/lib/wren/repos/myapp.git
+```
+
+Add these lines to `safe-commands.txt`:
+
+```
+=git ls-remote https://github.com/me/myapp refs/heads/main
+=git -C /var/lib/wren/repos/myapp.git fetch
+=git -C /var/lib/wren/repos/myapp.git log main --first-parent -n 20 --stat
+```
+
+Then ask her, with the commands, since she cannot see the list:
+
+> When something is merged to main of myapp, write a release note. Check with `git ls-remote https://github.com/me/myapp refs/heads/main`. Then run `git -C /var/lib/wren/repos/myapp.git fetch` and `git -C /var/lib/wren/repos/myapp.git log main --first-parent -n 20 --stat`.
+
+You get a draft up to a minute after a merge has reached GitHub, plus the time she needs to write it. She sees titles, descriptions and the names of changed files, not the code, and publishes nothing.
+
+For a private repository, give her user a read-only deploy key and use the SSH address. Never put a password or token in the address: it would be in the safe list, in her database and in what your model provider gets.
+
+## 9. Backups
 
 She makes one every day in `/var/lib/wren/backups`, checks that it can be read, and keeps the latest seven. If one fails, she tells you. A backup holds her database, memory, skills, applied changes and your two lists. It does not hold `wren.env`, because your keys are in there, so keep those somewhere safe yourself.
 
@@ -155,7 +182,7 @@ What was there before is kept in `backups/replaced-1`. Delete it when all is wel
 
 On a new server, follow this guide up to step 2, copy a backup into `/var/lib/wren/backups`, make it hers with `sudo chown -R wren:wren /var/lib/wren/backups`, and restore it before you start her.
 
-## 9. Know when she is down
+## 10. Know when she is down
 
 systemd starts her again after a crash. But she cannot tell you when the whole server is down, so let something outside watch her. A free service such as healthchecks.io works, and so does your own.
 
@@ -165,7 +192,7 @@ systemd starts her again after a crash. But she cannot tell you when the whole s
 
 She opens that address every 5 minutes while her database and Telegram work. The service sees your server's IP address and the times, nothing else.
 
-## 10. Update her
+## 11. Update her
 
 Send her `/update` in the chat, or run this on the server. It asks for your password when it needs it:
 

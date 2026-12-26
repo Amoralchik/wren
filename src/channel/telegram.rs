@@ -21,6 +21,7 @@ use crate::settings;
 use crate::skills;
 use crate::spending::{self, Limits};
 use crate::suggestions;
+use crate::triggers;
 use crate::update;
 use crate::watches;
 
@@ -55,6 +56,8 @@ const HELP: &str = "Send me a question about the server and I will look into it 
     /watch every 30m <what> - tell you when it changes. Also: every 2h, daily 08:00, or cron\n\
     /watches - what is being watched\n\
     /unwatch <number> - stop watching it\n\
+    /triggers - what I do by myself when something happens. Just ask me to set one up\n\
+    /untrigger <number> - stop doing it\n\
     /review - look over the server now, and suggest improvements\n\
     /memory - what I remember\n\
     /skills - tasks I have saved steps for. /skill <name> shows them\n\
@@ -197,6 +200,8 @@ enum Action<'a> {
     Watch(&'a str),
     Watches,
     Unwatch(&'a str),
+    Triggers,
+    Untrigger(&'a str),
     NotText,
     Job(Kind, &'a str),
 }
@@ -219,11 +224,13 @@ fn action(owner_id: i64, message: &Incoming) -> Action<'_> {
         Some("/spending") => Action::Spending,
         Some("/update") => Action::Update,
         Some("/watches") => Action::Watches,
+        Some("/triggers") => Action::Triggers,
         Some("/memory") => Action::Memory,
         Some("/skills" | "/skill") => Action::Skills,
         Some(text) if let Some(name) = after_command(text, "/skill") => Action::Skill(name),
         Some(text) if let Some(rest) = after_command(text, "/watch") => Action::Watch(rest),
         Some(text) if let Some(rest) = after_command(text, "/unwatch") => Action::Unwatch(rest),
+        Some(text) if let Some(rest) = after_command(text, "/untrigger") => Action::Untrigger(rest),
         Some(text) => match Kind::of_message(text) {
             (_, "") => Action::Help,
             (kind, request) => Action::Job(kind, request),
@@ -343,6 +350,11 @@ impl Telegram {
             Action::Unwatch(id) => match id.parse() {
                 Ok(id) if watches::remove(queue, id)? => format!("Watch {id} removed."),
                 _ => "There is no such watch. /watches shows their numbers.".to_owned(),
+            },
+            Action::Triggers => triggers::overview(queue)?,
+            Action::Untrigger(id) => match id.parse() {
+                Ok(id) if triggers::remove(queue, id)? => format!("Trigger {id} removed."),
+                _ => "There is no such trigger. /triggers shows their numbers.".to_owned(),
             },
             Action::Memory => memory::overview(&self.data_dir),
             Action::Skills => skills::overview(&self.data_dir),
@@ -708,8 +720,17 @@ fn replied(queue: &Queue, message: &Incoming) -> Result<Option<Replied>, String>
     Ok((job.is_some() || !text.is_empty()).then_some(Replied { job, text }))
 }
 
-/// One or two lines on how the job went, to go under its answer.
+/// A few lines on how the job went, to go under its answer.
 fn summary(job: &Job) -> String {
+    let went = how_it_went(job);
+    match job.trigger_id {
+        // Nobody asked just now, so say where it comes from.
+        Some(id) => format!("[trigger {id}: {}]\n{went}", truncate(&job.request, 100)),
+        None => went,
+    }
+}
+
+fn how_it_went(job: &Job) -> String {
     let note = truncate(job.note.as_deref().unwrap_or_default(), MAX_NOTE_CHARS);
     if let Some(watch_id) = job.watch_id {
         let watch = format!("watch {watch_id}: {}", job.request);
@@ -860,6 +881,8 @@ mod tests {
             (Some("/watch every 5m x"), Action::Watch("every 5m x")),
             (Some("/watch"), Action::Watch("")),
             (Some("/unwatch 3"), Action::Unwatch("3")),
+            (Some("/triggers"), Action::Triggers),
+            (Some("/untrigger 3"), Action::Untrigger("3")),
             (Some("/investigate"), Action::Help),
             (
                 Some("/investigate the disk"),

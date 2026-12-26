@@ -1,4 +1,5 @@
-//! Suggested changes to memory, skills and files on the server.
+//! Suggested changes to memory, skills and files on the server, and suggested
+//! triggers.
 //!
 //! A suggestion waits in the database until the owner approves it, in the
 //! chat, the UI or on the command line. Every approved one is a git commit in
@@ -16,12 +17,13 @@ use rusqlite::{OptionalExtension, Row, params};
 use crate::jobs::queue::{Queue, db};
 use crate::jobs::worker::replace;
 use crate::memory::{self, File};
-use crate::{changes, notices, skills};
+use crate::{changes, notices, skills, triggers};
 
 const REMEMBERED_ANSWERS: u32 = 20;
 const LISTED_ANSWERS: u32 = 20;
 const SKILL_PREFIX: &str = "skills/";
 const SERVER_PREFIX: &str = "file:";
+const TRIGGER_PREFIX: &str = "trigger: ";
 /// More than this would pile up when the owner does not answer.
 const MAX_WAITING_CHANGES: usize = 3;
 /// How long to wait for someone else who works on the files.
@@ -35,6 +37,8 @@ pub enum Target {
     Skill(String),
     /// A file on the server, by its real path.
     Server(String),
+    /// A new trigger, by the command it checks.
+    Trigger(String),
 }
 
 impl Target {
@@ -44,12 +48,16 @@ impl Target {
             Self::Memory(file) => file.name().to_owned(),
             Self::Skill(name) => format!("{SKILL_PREFIX}{name}"),
             Self::Server(path) => format!("{SERVER_PREFIX}{path}"),
+            Self::Trigger(command) => format!("{TRIGGER_PREFIX}{command}"),
         }
     }
 
     fn from_label(label: &str) -> Self {
         if let Some(path) = label.strip_prefix(SERVER_PREFIX) {
             return Self::Server(path.to_owned());
+        }
+        if let Some(command) = label.strip_prefix(TRIGGER_PREFIX) {
+            return Self::Trigger(command.to_owned());
         }
         match label.strip_prefix(SKILL_PREFIX) {
             Some(name) => Self::Skill(name.to_owned()),
@@ -65,10 +73,11 @@ pub struct Suggestion {
     pub id: i64,
     pub target: Target,
     /// For memory one line per change, `+ new fact` or `- old fact`. For a
-    /// skill its whole new text. For a file the new lines.
+    /// skill its whole new text. For a file the new lines. For a trigger the
+    /// task.
     pub change: String,
     /// The skill it would replace, as it was when this was suggested, or the
-    /// lines of the file.
+    /// lines of the file. For a trigger what its command returned then.
     pub base: Option<String>,
     /// The reason for a change to a file, on one line.
     why: Option<String>,
@@ -95,6 +104,7 @@ impl Suggestion {
                 ("Shall I change the file", path.as_str())
             }
             Target::Server(path) => ("Shall I create the file", path.as_str()),
+            Target::Trigger(_) => ("Shall I set up", "this trigger"),
             Target::Skill(name) => ("Shall I save these steps as the skill", name.as_str()),
             Target::Memory(file) => {
                 let has = |sign: char| self.change.lines().any(|line| line.starts_with(sign));
@@ -115,6 +125,21 @@ impl Suggestion {
         if let Target::Server(_) = self.target {
             let why = self.why.as_deref().unwrap_or_default();
             return changes::details(self.base.as_deref(), &self.change, why);
+        }
+        if let Target::Trigger(command) = &self.target {
+            let output = self.base.as_deref().unwrap_or_default().trim_end();
+            return format!(
+                "{}\n\nWhen this returns something new:\n{command}\n\nI do this:\n{}\n\n\
+                 I check once a minute, and do it at most {} times a day. It returns now:\n{}",
+                self.why.as_deref().unwrap_or_default(),
+                self.change,
+                triggers::MAX_JOBS_A_DAY,
+                if output.is_empty() {
+                    "(nothing)"
+                } else {
+                    output
+                }
+            );
         }
         match &self.base {
             Some(base) => {
@@ -138,13 +163,17 @@ impl Suggestion {
 
     /// Whether the lines of `details` are marked `+` and `-`.
     pub fn is_diff(&self) -> bool {
-        !matches!(self.target, Target::Skill(_)) || self.details() != self.whole()
+        match self.target {
+            Target::Memory(_) | Target::Server(_) => true,
+            Target::Skill(_) => self.details() != self.whole(),
+            Target::Trigger(_) => false,
+        }
     }
 
     /// One or two lines for the model, so it does not suggest this again.
     pub fn summary(&self) -> String {
         let change = match &self.target {
-            Target::Memory(_) => self.change.as_str(),
+            Target::Memory(_) | Target::Trigger(_) => self.change.as_str(),
             Target::Skill(_) => self.change.lines().next().unwrap_or_default(),
             Target::Server(_) => self.why.as_deref().unwrap_or_default(),
         };
@@ -169,7 +198,7 @@ pub fn suggest(
             skills::check(data_dir, name, change)?;
             skills::load(data_dir, name)
         }
-        Target::Server(_) => return Err("a change to a file needs a reason".to_owned()),
+        Target::Server(_) | Target::Trigger(_) => return Err("it needs a reason".to_owned()),
     };
     insert(queue, target, change, base.as_deref(), None)
 }
@@ -198,6 +227,29 @@ pub fn suggest_change(
     insert(queue, &Target::Server(path), new, old, Some(&why))
 }
 
+/// Stores a suggested trigger, after trying out its command.
+pub fn suggest_trigger(
+    queue: &Queue,
+    check: triggers::Check,
+    command: &str,
+    task: &str,
+    why: &str,
+) -> Result<(), String> {
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    let task = task.trim();
+    let (command, output) = triggers::try_out(check, command, task)?;
+    if triggers::exists(queue, &command, task)? {
+        return Err("this trigger is on already".to_owned());
+    }
+    insert(
+        queue,
+        &Target::Trigger(command),
+        task,
+        Some(&output),
+        Some(&why),
+    )
+}
+
 fn insert(
     queue: &Queue,
     target: &Target,
@@ -211,10 +263,19 @@ fn insert(
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM suggestions
              WHERE file = ?1 AND (
-                 (change = ?2 AND (?3 OR base IS ?4) AND status IN ('waiting', 'rejected'))
+                 (change = ?2 AND (?3 OR base IS ?4) AND status IN ('waiting', 'rejected')
+                  AND NOT ?5)
+                 -- The owner asks for triggers, so a rejected one may come back.
+                 OR (change = ?2 AND ?5 AND status = 'waiting')
                  -- Two texts for one skill would overwrite each other.
                  OR (?3 AND status = 'waiting')))",
-            params![label, change, matches!(target, Target::Skill(_)), base],
+            params![
+                label,
+                change,
+                matches!(target, Target::Skill(_)),
+                base,
+                matches!(target, Target::Trigger(_))
+            ],
             |row| row.get(0),
         )
         .map_err(db)?;
@@ -320,7 +381,10 @@ pub fn judge(queue: &Queue, data_dir: &Path, id: i64, approve: bool) -> Result<S
     }
 
     let (status, said) = if approve {
-        let done = match suggestion.target {
+        let done = match &suggestion.target {
+            Target::Trigger(command) => {
+                triggers::add(queue, command, &suggestion.change).map_err(Refused::Trouble)
+            }
             Target::Server(_) => changes::apply(queue, data_dir, &suggestion),
             _ => save(data_dir, &suggestion),
         };
@@ -331,10 +395,11 @@ pub fn judge(queue: &Queue, data_dir: &Path, id: i64, approve: bool) -> Result<S
         }
     } else {
         changes::check_reject(data_dir, &suggestion)?;
-        (
-            "rejected",
-            "Not saved. I will not suggest it again.".to_owned(),
-        )
+        let said = match suggestion.target {
+            Target::Trigger(_) => "Not set up. Ask me again if you want it changed.",
+            _ => "Not saved. I will not suggest it again.",
+        };
+        ("rejected", said.to_owned())
     };
     queue
         .conn
@@ -431,7 +496,9 @@ fn save(data_dir: &Path, suggestion: &Suggestion) -> Result<String, Refused> {
             skills::check(data_dir, name, &suggestion.change).map_err(Refused::Stale)?;
             (skills::path(data_dir, name), suggestion.change.clone())
         }
-        Target::Server(_) => return Err(Refused::Stale("it is not hers to save".to_owned())),
+        Target::Server(_) | Target::Trigger(_) => {
+            return Err(Refused::Stale("it is not hers to save".to_owned()));
+        }
     };
     let label = suggestion.target.label();
     // Keeps what the owner changed by hand apart from her change.
@@ -477,7 +544,7 @@ fn commit(data_dir: &Path, target: &Target, message: &str) -> Result<(), String>
             (folder, files)
         }
         Target::Skill(_) => (skills::folder(data_dir), vec!["."]),
-        Target::Server(_) => return Ok(()),
+        Target::Server(_) | Target::Trigger(_) => return Ok(()),
     };
     std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
     // Checked here, since git would otherwise use a repository further up.
@@ -544,11 +611,14 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use super::{Target, history, judge, not_accepted, remove_skill, suggest, waiting};
+    use super::{
+        Target, history, judge, not_accepted, remove_skill, suggest, suggest_trigger, waiting,
+    };
     use crate::jobs::queue::Queue;
     use crate::jobs::queue::tests::memory_queue;
     use crate::memory::{File, for_prompt};
     use crate::skills;
+    use crate::triggers;
 
     const USER: Target = Target::Memory(File::User);
 
@@ -597,6 +667,46 @@ mod tests {
         assert_eq!(not_accepted(&queue).expect("list").len(), 1);
         assert!(judge(&queue, &dir, 99, true).is_err());
 
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn a_trigger_is_shown_whole_and_on_only_after_approval() {
+        let queue = memory_queue();
+        let dir = temp_dir("trigger");
+        std::fs::create_dir_all(&dir).expect("create");
+        let suggest = || {
+            let check = |_: &str| Ok("aaa refs/heads/main\n".to_owned());
+            suggest_trigger(
+                &queue,
+                &check,
+                "git ls-remote",
+                "write a note",
+                "On a merge.",
+            )
+        };
+        suggest().expect("suggests");
+        assert!(suggest().is_err(), "waits already");
+        let suggestion = waiting(&queue).expect("list").remove(0);
+        assert_eq!(suggestion.question(), "Shall I set up this trigger?");
+        let details = suggestion.details();
+        for part in [
+            "git ls-remote",
+            "write a note",
+            "On a merge.",
+            "aaa refs/heads/main",
+        ] {
+            assert!(details.contains(part), "{details}");
+        }
+        assert!(!suggestion.is_diff());
+        let on = || triggers::exists(&queue, "git ls-remote", "write a note").expect("exists");
+
+        judge(&queue, &dir, suggestion.id, false).expect("rejects");
+        assert!(!on());
+        suggest().expect("asked for again");
+        judge(&queue, &dir, suggestion.id + 1, true).expect("approves");
+        assert!(on());
+        assert!(suggest().is_err(), "on already");
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 

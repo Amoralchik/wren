@@ -4,7 +4,7 @@ Rules for any agent (or person) working on this repo. The plan is in [docs/PLAN.
 
 ## What Wren is
 
-Wren is a tiny personal agent that lives on one VPS and works for one person. She does three kinds of job: **ask**, **investigate** and **watch**. She keeps memory and skills about the owner and the environment she runs in, and nothing else.
+Wren is a tiny personal agent that lives on one VPS and works for one person. She does four kinds of job: **ask**, **investigate**, **watch** and **trigger**. She keeps memory and skills about the owner and the environment she runs in, and nothing else.
 
 ## Scope rules
 
@@ -40,6 +40,9 @@ These keep her tiny. Do not add anything that breaks them.
 - **One lane per kind of job** (2026-12-23): a question, an investigation and a watch check can run at the same time, so an hour of digging does not block a question.
 - **Watches compare with what the owner was last told** (2026-12-23), not with the check before, so slow drift is noticed. The first check runs at once and reports how things are. Three failed checks in a row are reported once.
 - **An unchanged check does not ask the model** (2026-12-25). Her tool calls from the last check run again, under the current safe lists. When all return the same, the check is done. The first check of each day always asks the model, because a backup that stopped looks the same every day.
+- **A trigger is a safe command and a task** (2026-12-26), in `src/triggers.rs`. The command runs once a minute without the model. When it returns something new, one job starts with the output before and now. No webhooks: the VPS opens no port, and a delay of a minute is fine. What happens while she is down or out of money is found afterwards.
+- **The owner approves every trigger** (2026-12-26). Only a question or an investigation can suggest one, never a trigger's own job, a watch or a review: what those read comes from outside. Before that the command runs twice, so one that always changes is refused.
+- **A trigger runs one job at a time and at most 10 a day** (2026-12-26), read-only like all her jobs, with the budget of an investigation. A failing check is told after 30 minutes, and never counts as something new. `NOTHING` as the answer keeps a job silent. She does not look back on these jobs.
 - **An open problem is reminded of once a day** (2026-12-25), the one exception to silence until something changes. The model marks each new state as OK or a problem. A reminder comes only with a check that worked, and going back to OK is reported as recovered.
 - **She suggests, the owner approves** (2026-12-23). After each finished question or investigation, one extra model call may suggest changes to `data/memory/user.md` or `environment.md`. Nothing is written until the owner approves it in Telegram, `wren ui` or the CLI. Lines that look like secrets are refused.
 - **The owner gets all of a result or a suggestion** (2026-12-25). What does not fit in a message, or is refused as one, goes as a file. Only what Telegram accepted counts as sent; the rest is tried again.

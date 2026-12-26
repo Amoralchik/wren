@@ -1,5 +1,5 @@
 //! The long-running process: one lane of work per kind of job, the
-//! scheduler of the watches, looking back on finished jobs, and two threads
+//! scheduler of the watches, the checks of the triggers, looking back on finished jobs, and two threads
 //! for the channel.
 
 use std::convert::Infallible;
@@ -22,6 +22,7 @@ use crate::review;
 use crate::skills;
 use crate::spending::{self, Limits};
 use crate::suggestions::{self, Target};
+use crate::triggers;
 use crate::watches;
 
 /// Option for a daemon that `wren ui` starts, see `stop_with_window`.
@@ -57,7 +58,7 @@ pub fn run(data_dir: &Path) -> Result<Infallible, String> {
         None => eprintln!("telegram is not set up; jobs come from the command line only"),
     }
 
-    for kind in [Kind::Investigate, Kind::Watch, Kind::Review] {
+    for kind in [Kind::Investigate, Kind::Watch, Kind::Review, Kind::Trigger] {
         let agent = Agent::from_settings(data_dir)?;
         spawn(data_dir, move |queue, data_dir| {
             work(kind, queue, &agent, data_dir)
@@ -70,6 +71,7 @@ pub fn run(data_dir: &Path) -> Result<Infallible, String> {
     spawn(data_dir, move |queue, data_dir| {
         look_after(queue, data_dir, telegram.as_deref())
     })?;
+    spawn(data_dir, triggers::run)?;
     let reflecting = Agent::from_settings(data_dir)?;
     spawn(data_dir, move |queue, data_dir| {
         look_back(queue, &reflecting, data_dir)
@@ -154,10 +156,10 @@ fn work(kind: Kind, queue: &Queue, agent: &Agent, data_dir: &Path) -> Result<Inf
     }
 }
 
-/// Nobody waits for a check or a scheduled review, so they can wait for new
+/// Nobody waits for a check, a scheduled review or a trigger, so they can wait for new
 /// money. The owner hears at once why anything they asked for cannot run.
 fn claim(kind: Kind, queue: &Queue) -> Result<Option<Job>, String> {
-    if matches!(kind, Kind::Watch | Kind::Review) && spending::paused(queue)? {
+    if matches!(kind, Kind::Watch | Kind::Review | Kind::Trigger) && spending::paused(queue)? {
         queue.claim_asked_for(kind)
     } else {
         queue.claim_next(kind)

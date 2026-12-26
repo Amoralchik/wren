@@ -283,6 +283,7 @@ fn add_job(
         JobKind::Ask | JobKind::Watch => "You",
         JobKind::Investigate => "You, to investigate",
         JobKind::Review => "You, for a review",
+        JobKind::Trigger => "A trigger",
     };
     add(you, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
     add(&job.request, Style::new());

@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::queue::Kind;
 use super::queue::{Job, Queue, is_busy};
 use crate::agent::agent_loop::{Outcome, Progress};
-use crate::watches;
+use crate::{triggers, watches};
 
 /// Before a result is stored again that the busy database did not take.
 const STORE_RETRY: Duration = Duration::from_millis(500);
@@ -23,10 +23,11 @@ pub fn run(
 ) -> Result<bool, String> {
     let result = run(job);
     loop {
-        let stored = match (&result, job.watch_id) {
-            (_, Some(watch_id)) => watches::settle(queue, job, watch_id, &result),
-            (Ok(outcome), None) => queue.finish(job.id, outcome),
-            (Err(error), None) => queue.fail(job.id, error),
+        let stored = match (&result, job.watch_id, job.trigger_id) {
+            (_, Some(watch_id), _) => watches::settle(queue, job, watch_id, &result),
+            (_, _, Some(trigger_id)) => triggers::settle(queue, job, trigger_id, &result),
+            (Ok(outcome), ..) => queue.finish(job.id, outcome),
+            (Err(error), ..) => queue.fail(job.id, error),
         };
         match stored {
             // The work is done and paid for, so it is worth waiting.

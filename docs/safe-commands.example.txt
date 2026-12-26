@@ -39,5 +39,10 @@ du -sh
 # docs/DEPLOY.md for what else it needs.
 # =git -C /srv/myapp status
 
+# For a release note after each merge, see "Triggers" in docs/DEPLOY.md.
+# =git ls-remote https://github.com/me/myapp refs/heads/main
+# =git -C /var/lib/wren/repos/myapp.git fetch
+# =git -C /var/lib/wren/repos/myapp.git log main --first-parent -n 20 --stat
+
 # Left out on purpose: docker. It works only for members of the docker group,
 # who can do anything root can.
