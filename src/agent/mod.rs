@@ -233,7 +233,7 @@ impl Agent {
             part("Earlier in the chat, the owner", asked);
             part("Earlier in the chat, Wren", answered);
         }
-        part("The job, from the owner", &job.request);
+        part("The job, from the owner", &job.question());
         if job.kind.is_long() {
             part("Wren's notes", &worker::load_notes(&self.data_dir, job.id));
         }

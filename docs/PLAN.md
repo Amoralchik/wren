@@ -7,6 +7,7 @@ Saved from the Claude Docs plan on 2026-11-11.
 > - **Language: Rust**, not TypeScript on Node. The language row, the repo layout and phase 0 below are adapted to match.
 > - **Model provider: an OpenAI-compatible API**, behind one small model interface.
 > - **Terminal UI added** on 2026-12-23, between phases 3 and 4: `wren ui` for settings and chats.
+> - **Conversations in Telegram** added on 2026-12-26: she sees earlier messages, and the one you reply to.
 > - **Git:** local only until 2026-12-23, when Wren became open source.
 
 ## What Wren is
