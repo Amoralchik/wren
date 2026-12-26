@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 /// What changed after phase 2, in order. `PRAGMA user_version` counts how
 /// many of them a database already has.
-const UPGRADES: [&str; 12] = [
+const UPGRADES: [&str; 13] = [
     // Jobs that came in as a Telegram message.
     "ALTER TABLE jobs ADD COLUMN message_id INTEGER;
      ALTER TABLE jobs ADD COLUMN delivered_at INTEGER;",
@@ -117,6 +117,20 @@ const UPGRADES: [&str; 12] = [
     "ALTER TABLE jobs ADD COLUMN quoted TEXT;
      CREATE TABLE conversation (starts_after INTEGER NOT NULL);
      INSERT INTO conversation VALUES (0);",
+    // Triggers, and the jobs they start, each with what happened.
+    "CREATE TABLE triggers (
+         id            INTEGER PRIMARY KEY AUTOINCREMENT,
+         command       TEXT    NOT NULL,
+         task          TEXT    NOT NULL,
+         seen          TEXT,
+         checked_at    INTEGER NOT NULL DEFAULT 0,
+         failing_since INTEGER,
+         told_failing  INTEGER NOT NULL DEFAULT 0,
+         created_at    INTEGER NOT NULL DEFAULT (unixepoch())
+     );
+     ALTER TABLE jobs ADD COLUMN trigger_id INTEGER;
+     ALTER TABLE jobs ADD COLUMN event TEXT;
+     CREATE INDEX jobs_by_trigger ON jobs (trigger_id);",
 ];
 
 /// How much of a chat the model gets to see again.
@@ -131,7 +145,8 @@ const REQUEST_PREVIEW_CHARS: usize = 60;
 
 const COLUMNS: &str = "id, request, status, answer, note, turns, cost_usd, attempts, \
     datetime(created_at, 'unixepoch'), datetime(started_at, 'unixepoch'), \
-    datetime(finished_at, 'unixepoch'), kind, watch_id, quoted";
+    datetime(finished_at, 'unixepoch'), kind, watch_id, quoted, \
+    trigger_id, event";
 
 /// The text after a command such as `/watch`, when the message is one.
 pub fn after_command<'a>(text: &'a str, command: &str) -> Option<&'a str> {
@@ -149,6 +164,8 @@ pub enum Kind {
     Watch,
     /// A look over the server for things to improve.
     Review,
+    /// A task that a trigger started.
+    Trigger,
 }
 
 impl Kind {
@@ -158,12 +175,13 @@ impl Kind {
             Self::Investigate => "investigate",
             Self::Watch => "watch",
             Self::Review => "review",
+            Self::Trigger => "trigger",
         }
     }
 
     /// Long jobs take notes, end in a report and have the larger budget.
     pub fn is_long(self) -> bool {
-        matches!(self, Self::Investigate | Self::Review)
+        matches!(self, Self::Investigate | Self::Review | Self::Trigger)
     }
 
     /// Reads a chat message: `/investigate <task>` starts an investigation,
@@ -201,6 +219,9 @@ pub struct Job {
     pub watch_id: Option<i64>,
     /// The message this one replies to.
     pub quoted: Option<String>,
+    /// The trigger that started this job, and what happened.
+    pub trigger_id: Option<i64>,
+    event: Option<String>,
 }
 
 /// The message that the owner replies to in Telegram.
@@ -240,16 +261,22 @@ impl Job {
                 "investigate" => Kind::Investigate,
                 "watch" => Kind::Watch,
                 "review" => Kind::Review,
+                "trigger" => Kind::Trigger,
                 _ => Kind::Ask,
             },
             watch_id: row.get(12)?,
             quoted: row.get(13)?,
+            trigger_id: row.get(14)?,
+            event: row.get(15)?,
         })
     }
 
-    /// What the owner asks, with the message it is about.
+    /// What the owner asks, with the message or the event it is about.
     pub fn question(&self) -> String {
-        with_quote(&self.request, self.quoted.as_deref())
+        match &self.event {
+            Some(event) => format!("{}\n\n{event}", self.request),
+            None => with_quote(&self.request, self.quoted.as_deref()),
+        }
     }
 
     /// How to go on with a failed long job, which is too much work to
@@ -270,6 +297,7 @@ impl Job {
             Kind::Investigate => "[investigate] ",
             Kind::Watch => "[watch] ",
             Kind::Review => "[review] ",
+            Kind::Trigger => "[trigger] ",
         };
         let one_line = format!(
             "{label}{}",
@@ -626,7 +654,7 @@ impl Queue {
     }
 
     /// Finished jobs whose result was not sent yet, oldest first, each with
-    /// the message it answers. News from a watch or a review answers none. It is dropped
+    /// the message it answers. News from a watch, a review or a trigger answers none. It is dropped
     /// after two days, so a bot set up later does not send old news.
     pub fn undelivered(&self) -> Result<Vec<(Job, Option<i64>)>, String> {
         let mut statement = self
@@ -635,14 +663,14 @@ impl Queue {
                 "SELECT {COLUMNS}, message_id FROM jobs
                  WHERE delivered_at IS NULL
                    AND (message_id IS NOT NULL
-                        OR (kind IN ('watch', 'review') AND chat IS NULL AND silent = 0
+                        OR (kind IN ('watch', 'review', 'trigger') AND chat IS NULL AND silent = 0
                             AND finished_at > unixepoch() - 2 * 86400))
                    AND status IN ('done', 'failed')
                  ORDER BY id"
             ))
             .map_err(db)?;
         let jobs = statement
-            .query_map([], |row| Ok((Job::from_row(row)?, row.get(14)?)))
+            .query_map([], |row| Ok((Job::from_row(row)?, row.get(16)?)))
             .map_err(db)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db)?;
@@ -702,8 +730,8 @@ impl Queue {
         self.claim(kind, false)
     }
 
-    /// The same, but only a job that the owner waits for: no watch check, and
-    /// no scheduled review.
+    /// The same, but only a job that the owner waits for: no watch check, no
+    /// scheduled review, and none that a trigger started.
     pub fn claim_asked_for(&self, kind: Kind) -> Result<Option<Job>, String> {
         self.claim(kind, true)
     }
@@ -729,13 +757,15 @@ impl Queue {
 
     /// The oldest finished job nobody looked back on yet. Marks it at once: a
     /// missed suggestion is better than one that crashes her again and again.
+    /// Checks and what triggers start teach nothing about the owner.
     pub fn next_to_reflect(&self) -> Result<Option<Job>, String> {
         self.conn
             .query_row(
                 &format!(
                     "UPDATE jobs SET reflected = 1
                      WHERE id = (SELECT id FROM jobs
-                                 WHERE reflected = 0 AND status = 'done' AND watch_id IS NULL
+                                 WHERE reflected = 0 AND status = 'done'
+                                   AND watch_id IS NULL AND trigger_id IS NULL
                                  ORDER BY id LIMIT 1)
                      RETURNING {COLUMNS}"
                 ),

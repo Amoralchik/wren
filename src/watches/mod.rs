@@ -75,7 +75,7 @@ impl Problem {
 }
 
 /// Such as `3 hours`, rounded down.
-fn duration(seconds: i64) -> String {
+pub fn duration(seconds: i64) -> String {
     let minutes = seconds / 60;
     let (count, unit) = match minutes {
         ..1 => return "less than a minute".to_owned(),
@@ -487,7 +487,7 @@ enum Verdict {
 
 /// Splits off the first word. Models like to dress it up, as in
 /// "**CHANGED**:".
-fn first_word(text: &str) -> (&str, &str) {
+pub fn first_word(text: &str) -> (&str, &str) {
     let start = text.trim_start_matches(|c: char| !c.is_alphanumeric());
     let length = start
         .find(|c: char| !c.is_alphanumeric())
@@ -549,7 +549,7 @@ fn forget_old_checks(queue: &Queue) -> Result<Vec<i64>, String> {
         .prepare_cached(
             "DELETE FROM jobs WHERE id IN (
                  SELECT id FROM (
-                     SELECT id, row_number() OVER (PARTITION BY watch_id ORDER BY id DESC) AS place
+                     SELECT id, row_number() OVER (PARTITION BY watch_id, trigger_id ORDER BY id DESC) AS place
                      FROM jobs WHERE silent = 1 AND status IN ('done', 'failed'))
                  WHERE place > ?1)
              RETURNING id",

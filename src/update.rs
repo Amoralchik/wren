@@ -82,7 +82,7 @@ pub fn request(data_dir: &Path) -> String {
     if !is_watched(data_dir) {
         return format!(
             "Updating from the chat works only when my data is in {DATA_FOLDER}, and it is in {}. \
-             Update by hand, as at the end of section 10 of docs/DEPLOY.md.",
+             Update by hand, as at the end of section 11 of docs/DEPLOY.md.",
             data_dir.display()
         );
     }

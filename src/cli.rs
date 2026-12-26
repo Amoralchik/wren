@@ -9,7 +9,8 @@ use std::time::Duration;
 use crate::jobs::queue::{DONE, FAILED, Job, Kind, Queue};
 use crate::jobs::worker;
 use crate::{
-    backup, daemon, memory, notices, review, skills, spending, suggestions, ui, update, watches,
+    backup, daemon, memory, notices, review, skills, spending, suggestions, triggers, ui, update,
+    watches,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -25,6 +26,8 @@ const SKILL_USAGE: &str = "use 'skill list', 'skill show <name>' or 'skill remov
 
 const WATCH_USAGE: &str = "use 'watch add <when> <what>', 'watch list' or 'watch remove <id>'";
 
+const TRIGGER_USAGE: &str = "use 'trigger list' or 'trigger remove <id>'";
+
 const USAGE: &str = "\
 Usage: wren <COMMAND>
 
@@ -37,6 +40,9 @@ Commands:
                       When: 'every 30m', 'every 2h', 'daily 08:00', or cron in quotes
   watch list          Show what is being watched
   watch remove <id>   Stop watching it
+  trigger list        Show what she does by herself when something happens.
+                      To set one up, ask her for it
+  trigger remove <id> Stop doing it
   memory show         Show what she remembers, and what she suggests to remember
   memory approve <id>, memory reject <id>
                       Judge a suggestion: for memory, a skill or a file on the server
@@ -90,6 +96,8 @@ enum Command {
     WatchAdd(String),
     WatchList,
     WatchRemove(i64),
+    TriggerList,
+    TriggerRemove(i64),
     JobList,
     JobShow(i64),
     JobRetry(i64),
@@ -128,6 +136,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Command {
             })
         }
         Some("watch") => parse_watch(args),
+        Some("trigger") => match (args.next().as_deref(), args.next().map(|id| id.parse())) {
+            (Some("list"), None) => Command::TriggerList,
+            (Some("remove"), Some(Ok(id))) => Command::TriggerRemove(id),
+            _ => Command::Invalid(TRIGGER_USAGE.to_owned()),
+        },
         Some("memory") => match (args.next().as_deref(), args.next().map(|id| id.parse())) {
             (Some("show"), None) => Command::MemoryShow,
             (Some("history"), None) => Command::MemoryHistory,
@@ -196,6 +209,8 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
         Command::WatchAdd(text) => watch_add(&text),
         Command::WatchList => watch_list(),
         Command::WatchRemove(id) => watch_remove(id),
+        Command::TriggerList => trigger_list(),
+        Command::TriggerRemove(id) => trigger_remove(id),
         Command::JobList => job_list(),
         Command::JobShow(id) => job_show(id),
         Command::JobRetry(id) => job_retry(id),
@@ -341,6 +356,19 @@ fn watch_remove(id: i64) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn trigger_list() -> Result<ExitCode, String> {
+    println!("{}", triggers::overview(&open_queue()?)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn trigger_remove(id: i64) -> Result<ExitCode, String> {
+    if !triggers::remove(&open_queue()?, id)? {
+        return Err(format!("there is no trigger {id}"));
+    }
+    println!("trigger {id} removed");
+    Ok(ExitCode::SUCCESS)
+}
+
 fn job_retry(id: i64) -> Result<ExitCode, String> {
     if !open_queue()?.retry(id)? {
         return Err(format!("there is no failed job {id}"));
@@ -442,7 +470,7 @@ fn job_show(id: i64) -> Result<ExitCode, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, JOB_USAGE, MEMORY_USAGE, SKILL_USAGE, WATCH_USAGE, parse};
+    use super::{Command, JOB_USAGE, MEMORY_USAGE, SKILL_USAGE, TRIGGER_USAGE, WATCH_USAGE, parse};
 
     fn parse_strs(args: &[&str]) -> Command {
         parse(args.iter().map(|arg| (*arg).to_owned()))
@@ -547,6 +575,16 @@ mod tests {
             Command::WatchRemove(3)
         );
         assert_eq!(parse_strs(&["watch", "remove"]), invalid(WATCH_USAGE));
+    }
+
+    #[test]
+    fn trigger_commands() {
+        assert_eq!(parse_strs(&["trigger", "list"]), Command::TriggerList);
+        assert_eq!(
+            parse_strs(&["trigger", "remove", "3"]),
+            Command::TriggerRemove(3)
+        );
+        assert_eq!(parse_strs(&["trigger", "remove"]), invalid(TRIGGER_USAGE));
     }
 
     #[test]

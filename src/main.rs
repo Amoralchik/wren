@@ -16,6 +16,7 @@ mod settings;
 mod skills;
 mod spending;
 mod suggestions;
+mod triggers;
 mod ui;
 mod update;
 mod watches;

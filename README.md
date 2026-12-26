@@ -29,6 +29,8 @@ One Rust binary, one SQLite file, no agent framework, no open ports. She works w
 
 The screenshots show the real `wren ui`, with an invented server and scripted answers. The colors come from your terminal's theme; these use [Wren's own](docs/BRAND.md#terminal-theme).
 
+**Triggers do a task when something happens.** Ask her in the chat: "when something is merged to main, write a release note". You approve it once, and get a draft after each merge. Looking whether something happened costs nothing. [How to set that up](docs/DEPLOY.md#8-triggers).
+
 ## Try it
 
 You need Rust 1.98 or newer, a C compiler, `git`, and a key for a model API.
@@ -55,7 +57,7 @@ cp docs/safe-folders.example.txt data/safe-folders.txt
 - **Changes** to a file are shown to you line by line and written only after you approve. The old file and the diff are kept.
 - **Telegram**: only your user ID is answered.
 
-What she reads, including file contents and command output, is sent to the model provider you choose. Passwords and keys she recognises are blanked out first, but that catches common cases, not all of them. Model calls cost money; every job has a limit, and so do all jobs together: $5 a day and $30 a month unless you change it. She warns you at 80%. Watches and weekly reviews run without you asking. The limits need a provider that reports what a call cost, as OpenRouter does; set one at the provider as well.
+What she reads, including file contents and command output, is sent to the model provider you choose. Passwords and keys she recognises are blanked out first, but that catches common cases, not all of them. Model calls cost money; every job has a limit, and so do all jobs together: $5 a day and $30 a month unless you change it. She warns you at 80%. Watches, triggers and weekly reviews run without you asking. The limits need a provider that reports what a call cost, as OpenRouter does; set one at the provider as well.
 
 ## Contributing
 

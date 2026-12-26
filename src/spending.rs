@@ -281,6 +281,7 @@ pub fn overview(queue: &Queue, limits: Limits) -> Result<String, String> {
             "investigate" => "investigations",
             "watch" => "watches",
             "review" => "reviews",
+            "trigger" => "triggers",
             _ => "looking back on jobs",
         };
         lines.push(format!("${cost:.4}  {name} ({calls} model calls)"));

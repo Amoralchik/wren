@@ -37,8 +37,10 @@ struct World {
     pings: usize,
     /// What the provider says a plain question cost.
     cost: Option<f64>,
-    /// The file a review wants to change.
+    /// The file a review wants to change, or the folder of the repositories.
     config: String,
+    /// Jobs that a trigger started.
+    triggered: usize,
 }
 
 struct Fake {
@@ -326,9 +328,71 @@ fn review(body: &str, world: &Mutex<World>) -> Value {
     json!({"choices": [{"message": message}]})
 }
 
+/// Suggests the trigger, and later does its task: gets the new commits, and
+/// writes about them if the last one is a merge.
+fn release_note(body: &str, world: &Mutex<World>) -> Value {
+    let request: Value = serde_json::from_str(body).expect("json");
+    let messages = request["messages"].as_array().expect("messages");
+    let results: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
+    let started = body.contains("This job was started by a trigger");
+    let may_suggest = request["tools"].to_string().contains("propose_trigger");
+    assert_eq!(may_suggest, !started, "{body}");
+
+    let mut world = world.lock().expect("lock");
+    let git = world.config.clone();
+    let call = |name: &str, arguments: Value| {
+        json!({"role": "assistant", "content": null, "tool_calls": [{
+            "id": format!("c{}", results.len()), "type": "function",
+            "function": {"name": name, "arguments": arguments.to_string()},
+        }]})
+    };
+    let says = |text: &str| json!({"role": "assistant", "content": text});
+    let message = match (started, results.as_slice()) {
+        (false, []) => call(
+            "propose_trigger",
+            json!({
+                "command": format!("git ls-remote {git}/origin.git refs/heads/main"),
+                "task": "Write a release note for each new merge",
+                "why": "You get a note after each merge.",
+            }),
+        ),
+        (false, _) => says("I suggested it."),
+        (true, []) => {
+            world.triggered += 1;
+            call(
+                "shell",
+                json!({"command": format!("git -C {git}/mirror.git fetch")}),
+            )
+        }
+        (true, [_]) => call(
+            "shell",
+            json!({"command": format!("git -C {git}/mirror.git log main --first-parent -n 20 --stat")}),
+        ),
+        (true, [.., log]) => {
+            let log = log["content"].as_str().expect("text");
+            let last = log.split("commit ").nth(1).expect("a commit");
+            let hash = last.lines().next().expect("a hash");
+            let event = messages[1]["content"].as_str().expect("text");
+            let now = event.split("returns now:").nth(1).expect("the output");
+            assert!(now.contains(hash), "{event}\n{log}");
+            match last.split("Merge: ").nth(1) {
+                Some(merge) => {
+                    let title = merge.lines().find(|line| line.starts_with("    "));
+                    says(&format!("Release note: {}", title.expect("a title").trim()))
+                }
+                None => says("NOTHING"),
+            }
+        }
+    };
+    json!({"choices": [{"message": message}]})
+}
+
 fn model(body: &str, world: &Mutex<World>) -> Value {
     if body.contains("You look after the memory") {
         return reflection(body);
+    }
+    if body.contains("when something is merged") || body.contains("This job was started by") {
+        return release_note(body, world);
     }
     if body.contains("This job is a review") {
         return review(body, world);
@@ -847,6 +911,168 @@ fn an_approved_improvement_is_applied_and_logged_with_its_diff() {
     drop(daemon);
     std::fs::remove_dir_all(&data_dir).expect("clean up");
     std::fs::remove_dir_all(&server).expect("clean up");
+}
+
+/// A repository to merge in, and her own copy of it.
+struct Repositories(PathBuf);
+
+impl Repositories {
+    fn new() -> Self {
+        let folder = temp_data_dir("trigger-server");
+        std::fs::create_dir_all(&folder).expect("create");
+        let new = Self(folder);
+        new.git("init --quiet --bare --initial-branch=main origin.git");
+        new.git("init --quiet --initial-branch=main work");
+        new.push("first");
+        new.git("clone --quiet --mirror origin.git mirror.git");
+        new
+    }
+
+    fn git(&self, arguments: &str) {
+        let done = Command::new("git")
+            .current_dir(&self.0)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@localhost"])
+            .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+            .args(arguments.split(' '))
+            .output()
+            .expect("git runs");
+        assert!(done.status.success(), "git {arguments}: {done:?}");
+    }
+
+    fn push(&self, title: &str) {
+        self.git(&format!("-C work commit --quiet --allow-empty -m {title}"));
+        self.git("-C work push --quiet ../origin.git main");
+    }
+
+    fn merge(&self, title: &str) {
+        self.git("-C work checkout --quiet -b change");
+        self.git("-C work commit --quiet --allow-empty -m work");
+        self.git("-C work checkout --quiet main");
+        self.git(&format!("-C work merge --quiet --no-ff -m {title} change"));
+        self.git("-C work branch --quiet -d change");
+        self.git("-C work push --quiet ../origin.git main");
+    }
+
+    /// With forward slashes, so the path needs no escaping.
+    fn path(&self) -> String {
+        self.0.display().to_string().replace('\\', "/")
+    }
+
+    fn safe_list(&self) -> String {
+        let folder = self.path();
+        format!(
+            "=git ls-remote {folder}/origin.git refs/heads/main\n\
+             =git -C {folder}/mirror.git fetch\n\
+             =git -C {folder}/mirror.git log main --first-parent -n 20 --stat\n"
+        )
+    }
+}
+
+fn wait_for_row(database: &rusqlite::Connection, what: &str, table_and_condition: &str) {
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM {table_and_condition})");
+    let deadline = Instant::now() + PATIENCE;
+    while !database
+        .query_row(&sql, [], |row| row.get::<_, bool>(0))
+        .expect("query")
+    {
+        assert!(Instant::now() < deadline, "gave up waiting for {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Makes her believe that a minute went by, and waits for the check.
+fn check_triggers(database: &rusqlite::Connection) {
+    database
+        .execute("UPDATE triggers SET checked_at = 0", [])
+        .expect("update");
+    wait_for_row(database, "the check", "triggers WHERE checked_at > 0");
+}
+
+#[test]
+fn each_merge_brings_one_release_note() {
+    let data_dir = temp_data_dir("trigger");
+    std::fs::create_dir_all(&data_dir).expect("create");
+    let server = Repositories::new();
+    std::fs::write(data_dir.join("safe-commands.txt"), server.safe_list()).expect("write");
+
+    let fake = Fake::start();
+    fake.change(|world| world.config = server.path());
+    let daemon = fake.daemon(&data_dir);
+    fake.message(1, OWNER, "when something is merged, write a release note");
+    fake.wait_for("the suggestion", |world| {
+        let asks = |(_, body): &(String, String)| body.contains("Shall I set up this trigger?");
+        world.sent.iter().any(asks)
+    });
+    let database = rusqlite::Connection::open(data_dir.join("wren.db")).expect("database");
+    database.busy_timeout(PATIENCE).expect("timeout");
+    let notes = |world: &World| {
+        let note = |(_, body): &&(String, String)| body.contains("Release note: ");
+        world.sent.iter().filter(note).count()
+    };
+
+    server.merge("Before-the-approval");
+    fake.change(|world| {
+        world.updates.push(json!({
+            "update_id": 2,
+            "callback_query": {
+                "id": "2", "from": {"id": OWNER}, "data": "memory 1 yes",
+                "message": {"message_id": 77, "chat": {"id": OWNER}, "text": "?"},
+            },
+        }));
+    });
+    wait_for_row(&database, "the start", "triggers WHERE seen IS NOT NULL");
+    for _ in 0..3 {
+        check_triggers(&database);
+    }
+    fake.change(|world| assert_eq!(world.triggered, 0, "nothing happened"));
+
+    server.merge("Add-dark-mode");
+    check_triggers(&database);
+    fake.wait_for("the note", |world| notes(world) == 1);
+    fake.change(|world| {
+        let (_, body) = world.sent.last().expect("the note");
+        assert!(body.contains("Release note: Add-dark-mode"), "{body}");
+        assert!(body.contains("[trigger 1: Write a release note"), "{body}");
+    });
+    check_triggers(&database);
+
+    // A push without a merge is dealt with in silence.
+    server.push("direct");
+    check_triggers(&database);
+    wait_for_row(
+        &database,
+        "the silent job",
+        "jobs WHERE silent = 1 AND status = 'done'",
+    );
+
+    // What happens while she is down is found afterwards.
+    drop(daemon);
+    server.merge("Fix-the-login");
+    database
+        .execute("UPDATE triggers SET checked_at = 0", [])
+        .expect("update");
+    let daemon = fake.daemon(&data_dir);
+    fake.wait_for("the second note", |world| notes(world) == 2);
+    check_triggers(&database);
+    fake.change(|world| {
+        assert_eq!(world.triggered, 3);
+        let (_, body) = world.sent.last().expect("the note");
+        assert!(body.contains("Release note: Fix-the-login"), "{body}");
+        world.sent.clear();
+    });
+
+    // The updates from before are sent again to a new daemon, and do nothing.
+    fake.message(3, OWNER, "/triggers");
+    fake.message(4, OWNER, "/untrigger 1");
+    fake.wait_for("the end", |world| {
+        let removed = |(_, body): &(String, String)| body.contains("Trigger 1 removed.");
+        world.sent.iter().any(removed)
+    });
+
+    drop(daemon);
+    drop(database);
+    std::fs::remove_dir_all(&data_dir).expect("clean up");
+    std::fs::remove_dir_all(&server.0).expect("clean up");
 }
 
 #[test]

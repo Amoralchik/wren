@@ -7,7 +7,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +23,7 @@ pub const NOTE: &str = "note";
 pub const SEARCH_JOURNAL: &str = "search_journal";
 pub const USE_SKILL: &str = "use_skill";
 pub const PROPOSE_CHANGE: &str = "propose_change";
+pub const PROPOSE_TRIGGER: &str = "propose_trigger";
 
 /// The lists only the owner edits, in the data folder.
 pub const SAFE_COMMANDS: &str = "safe-commands.txt";
@@ -192,6 +193,41 @@ impl Tools {
         )
     }
 
+    /// The extra tool of what the owner asks. The agent handles it itself.
+    pub fn trigger_spec() -> ToolSpec {
+        ToolSpec::function(
+            PROPOSE_TRIGGER,
+            "Suggest a trigger: a task you do each time something happens, such as a release note \
+             after each merge. Only when the owner asks for that. A command is run once a minute, \
+             without you, and when it returns something new you get the task with its output \
+             before and now. Nothing is set up until the owner approves it. To only hear about a \
+             change, a watch is enough: the owner adds one with /watch.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "A command on the safe list whose output changes only when \
+                            it happens. For a merge to main: \
+                            git ls-remote https://github.com/me/myapp refs/heads/main"
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "What to do each time, complete in itself: you will not \
+                            see this conversation then. Name the commands to run, which must be \
+                            on the safe list too, and what the owner wants to get"
+                    },
+                    "why": {
+                        "type": "string",
+                        "description": "One sentence for the owner: when this will run, and what \
+                            they will get"
+                    }
+                },
+                "required": ["command", "task", "why"]
+            }),
+        )
+    }
+
     /// Runs one tool call. The result is raw: see `presentable`.
     pub fn run(&self, name: &str, arguments: &str) -> Result<String, String> {
         match name {
@@ -209,6 +245,23 @@ impl Tools {
         });
         // Before cutting: half a secret would not be recognised.
         truncate(&redact(&output), MAX_OUTPUT_CHARS)
+    }
+
+    /// Runs the check of a trigger and returns what it printed, ready to
+    /// compare and to show. Anything but a clean, whole result is an error:
+    /// it must not pass for something new.
+    pub fn check(&self, command: &str) -> Result<String, String> {
+        let ran = self.start(command)?;
+        if !ran.status.is_some_and(|status| status.success()) || !ran.complete {
+            let said = self.presentable(ran.text());
+            return Err(format!("'{command}' failed: {}", truncate(&said, 500)));
+        }
+        if ran.stdout.chars().count() > MAX_OUTPUT_CHARS {
+            return Err(format!(
+                "'{command}' prints more than {MAX_OUTPUT_CHARS} characters, too much to compare"
+            ));
+        }
+        Ok(self.presentable(ran.stdout))
     }
 
     fn read_file(&self, path: &str) -> Result<String, String> {
@@ -231,6 +284,11 @@ impl Tools {
     }
 
     fn shell(&self, command: &str) -> Result<String, String> {
+        self.start(command).map(|ran| ran.text())
+    }
+
+    /// Runs a command, if it is on the owner's list.
+    fn start(&self, command: &str) -> Result<Ran, String> {
         if command.contains(SHELL_SYNTAX) {
             return Err(
                 "shell syntax is not available; give one plain command with its arguments"
@@ -311,7 +369,40 @@ pub fn string_argument(arguments: &str, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing string argument '{key}'"))
 }
 
-fn run_command(words: &[&str], timeout: Duration) -> Result<String, String> {
+/// A command that has ended.
+struct Ran {
+    /// `None` when it took too long and was killed.
+    status: Option<ExitStatus>,
+    timeout: Duration,
+    stdout: String,
+    stderr: String,
+    /// Whether that is all of its output.
+    complete: bool,
+}
+
+impl Ran {
+    /// What the model gets to read.
+    fn text(&self) -> String {
+        let header = match self.status {
+            Some(status) => match status.code() {
+                Some(code) => format!("exit code: {code}"),
+                None => "ended by a signal".to_owned(),
+            },
+            None => format!("killed after {} seconds", self.timeout.as_secs()),
+        };
+        let mut output = format!("{header}\n{}", self.stdout);
+        if !self.stderr.trim().is_empty() {
+            output.push_str("\nstderr:\n");
+            output.push_str(&self.stderr);
+        }
+        if !self.complete {
+            output.push_str("\n[it left something running, so some output may be missing]");
+        }
+        output
+    }
+}
+
+fn run_command(words: &[&str], timeout: Duration) -> Result<Ran, String> {
     let mut command = Command::new(words[0]);
     for name in SECRET_ENV {
         command.env_remove(name);
@@ -363,24 +454,13 @@ fn run_command(words: &[&str], timeout: Duration) -> Result<String, String> {
         kill_group(&child);
         ended(POLL * 4);
     }
-    let (stdout, stderr) = (stdout.text(), stderr.text());
-
-    let header = match status {
-        Some(status) => match status.code() {
-            Some(code) => format!("exit code: {code}"),
-            None => "ended by a signal".to_owned(),
-        },
-        None => format!("killed after {} seconds", timeout.as_secs()),
-    };
-    let mut output = format!("{header}\n{stdout}");
-    if !stderr.trim().is_empty() {
-        output.push_str("\nstderr:\n");
-        output.push_str(&stderr);
-    }
-    if !complete {
-        output.push_str("\n[it left something running, so some output may be missing]");
-    }
-    Ok(output)
+    Ok(Ran {
+        status,
+        timeout,
+        stdout: stdout.text(),
+        stderr: stderr.text(),
+        complete,
+    })
 }
 
 /// Kills a command with everything it started. The standard library kills
@@ -662,6 +742,17 @@ mod tests {
 
     /// What a command starts can hold its pipes open long after it ended.
     #[test]
+    fn a_check_returns_the_plain_output_and_a_failure_is_an_error() {
+        let tools = tools("git *");
+        let version = tools.check("git --version").expect("works");
+        assert!(version.starts_with("git version"), "{version}");
+        let failed = tools.check("git no-such-command").expect_err("fails");
+        assert!(failed.contains("exit code: 1"), "{failed}");
+        let refused = tools.check("whoami").expect_err("not listed");
+        assert!(refused.contains("not on the owner's safe list"));
+    }
+
+    #[test]
     fn a_command_that_leaves_something_running_is_not_waited_for() {
         #[cfg(unix)]
         let (ends, hangs) = (
@@ -679,7 +770,9 @@ mod tests {
         );
         for (words, header) in [(ends, "exit code: 0"), (hangs, "killed after 1 seconds")] {
             let started = Instant::now();
-            let output = run_command(&words, Duration::from_secs(1)).expect("runs");
+            let output = run_command(&words, Duration::from_secs(1))
+                .expect("runs")
+                .text();
             assert!(started.elapsed() < Duration::from_secs(6), "{output}");
             assert!(output.starts_with(header), "{output}");
             assert!(output.contains("hi"), "{output}");

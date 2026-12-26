@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use agent_loop::{Budget, Look, Outcome, Progress, Purse, Setup};
 use model::{Message, OpenAiCompatible};
-use tools::{NOTE, PROPOSE_CHANGE, SEARCH_JOURNAL, Tools, USE_SKILL, string_argument};
+use tools::{
+    NOTE, PROPOSE_CHANGE, PROPOSE_TRIGGER, SAFE_COMMANDS, SEARCH_JOURNAL, Tools, USE_SKILL,
+    string_argument,
+};
 
 use crate::jobs::queue::{Job, Kind, Queue};
 use crate::jobs::worker;
@@ -102,7 +105,7 @@ impl Agent {
         }
         let budget = match job.kind {
             Kind::Ask | Kind::Watch => &self.ask,
-            Kind::Investigate | Kind::Review => {
+            Kind::Investigate | Kind::Review | Kind::Trigger => {
                 specs.push(Tools::note_spec());
                 if job.kind == Kind::Review {
                     specs.push(Tools::propose_spec());
@@ -110,6 +113,10 @@ impl Agent {
                 &self.investigate
             }
         };
+
+        if may_propose_trigger(job) {
+            specs.push(Tools::trigger_spec());
+        }
 
         let system_prompt = prompt::system_prompt(
             job.kind,
@@ -151,16 +158,27 @@ impl Agent {
     }
 }
 
+/// Only a job that the owner asked for. What a trigger, a watch or a review
+/// reads must not lead to more of them.
+fn may_propose_trigger(job: &Job) -> bool {
+    matches!(job.kind, Kind::Ask | Kind::Investigate)
+}
+
+/// The tools under the owner's lists as they are now.
+pub fn load_tools(data_dir: &Path) -> Tools {
+    Tools::load(
+        data_dir,
+        SECRET_ENV
+            .iter()
+            .filter_map(|name| settings::get(name))
+            .collect(),
+    )
+}
+
 impl Agent {
     /// Read per job, so the owner's edits to the lists apply at once.
     fn tools(&self) -> Tools {
-        Tools::load(
-            &self.data_dir,
-            SECRET_ENV
-                .iter()
-                .filter_map(|name| settings::get(name))
-                .collect(),
-        )
+        load_tools(&self.data_dir)
     }
 
     /// Runs the tool calls of an earlier check again, under today's safe
@@ -184,6 +202,9 @@ impl Agent {
             PROPOSE_CHANGE if job.kind == Kind::Review => self
                 .propose_change(arguments)
                 .map(|()| "sent to the owner, who decides".to_owned()),
+            PROPOSE_TRIGGER if may_propose_trigger(job) => self
+                .propose_trigger(tools, arguments)
+                .map(|()| "sent to the owner, who decides. It is not on yet".to_owned()),
             USE_SKILL => string_argument(arguments, "name").and_then(|skill| {
                 skills::load(&self.data_dir, skill.trim())
                     .ok_or_else(|| format!("there is no skill '{skill}'"))
@@ -205,6 +226,22 @@ impl Agent {
             .filter(|old| !old.is_empty());
         let queue = Queue::open(&crate::database_path(&self.data_dir))?;
         suggestions::suggest_change(&queue, &self.data_dir, &path, old.as_deref(), &new, &why)
+    }
+
+    fn propose_trigger(&self, tools: &Tools, arguments: &str) -> Result<(), String> {
+        let command = string_argument(arguments, "command")?;
+        let task = string_argument(arguments, "task")?;
+        let why = string_argument(arguments, "why")?;
+        let queue = Queue::open(&crate::database_path(&self.data_dir))?;
+        let check = |command: &str| {
+            tools.check(command).map_err(|error| {
+                format!(
+                    "{error}. If it is not allowed, tell the owner which line to add to \
+                     {SAFE_COMMANDS}: ={command}"
+                )
+            })
+        };
+        suggestions::suggest_trigger(&queue, &check, &command, &task, &why)
     }
 
     /// Looks back on a finished job, and returns what the model wants to
@@ -281,7 +318,7 @@ mod tests {
     use std::time::Duration;
 
     use super::model::OpenAiCompatible;
-    use super::tools::{SEARCH_JOURNAL, Tools, USE_SKILL};
+    use super::tools::{PROPOSE_TRIGGER, SEARCH_JOURNAL, Tools, USE_SKILL};
     use super::{Agent, Budget};
     use crate::jobs::queue::Kind;
     use crate::jobs::queue::tests::memory_queue;
@@ -300,6 +337,32 @@ mod tests {
             investigate: budget(),
             data_dir: data_dir.to_owned(),
         }
+    }
+
+    #[test]
+    fn only_the_owners_own_jobs_can_suggest_a_trigger() {
+        let dir = std::env::temp_dir().join(format!("wren-propose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let arguments = r#"{"command":"git ls-remote","task":"tell me","why":"news"}"#;
+        let queue = memory_queue();
+        for (kind, expected) in [
+            (Kind::Trigger, "unknown tool"),
+            (Kind::Watch, "unknown tool"),
+            (Kind::Review, "unknown tool"),
+            // Allowed to ask, but the command is not on the list.
+            (Kind::Ask, "add to safe-commands.txt: =git ls-remote"),
+            (
+                Kind::Investigate,
+                "add to safe-commands.txt: =git ls-remote",
+            ),
+        ] {
+            let id = queue.enqueue("x", kind).expect("enqueue");
+            let job = queue.get(id).expect("get").expect("the job");
+            let tools = Tools::load(&dir, Vec::new());
+            let said = agent(&dir).call_tool(&tools, &job, PROPOSE_TRIGGER, arguments);
+            assert!(said.contains(expected), "{kind:?}: {said}");
+        }
+        std::fs::remove_dir_all(&dir).expect("clean up");
     }
 
     /// The owner may have written these by hand, with a password in them.
