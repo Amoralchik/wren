@@ -4,7 +4,8 @@ use std::path::Path;
 
 use super::worker;
 use crate::agent::tools::{
-    DOING, NOTE, PROPOSE_CHANGE, PROPOSE_TRIGGER, SEARCH_JOURNAL, USE_SKILL, string_argument,
+    DOING, NOTE, PROPOSE_ACCESS, PROPOSE_CHANGE, PROPOSE_TRIGGER, SEARCH_JOURNAL, USE_SKILL,
+    string_argument,
 };
 
 const MAX_DOING_CHARS: usize = 80;
@@ -54,7 +55,9 @@ fn started(tool: &str, arguments: &str) -> Step {
         SEARCH_JOURNAL => ("Looking through my journal", argument("words")),
         USE_SKILL => ("Following saved steps", argument("name")),
         NOTE => ("Writing down what I found", String::new()),
-        PROPOSE_CHANGE | PROPOSE_TRIGGER => ("Preparing a suggestion for you", String::new()),
+        PROPOSE_ACCESS | PROPOSE_CHANGE | PROPOSE_TRIGGER => {
+            ("Preparing a suggestion for you", String::new())
+        }
         _ => ("Working on it", String::new()),
     };
     let doing: String = one_line(&argument(DOING))

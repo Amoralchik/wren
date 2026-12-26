@@ -16,7 +16,7 @@ These keep her tiny. Do not add anything that breaks them.
 - No rewriting her own code, and no general self-improvement beyond memory and skills about the owner and the environment.
 - Nothing runs on the owner's own PC. The VPS does the work.
 - No secrets, tokens or passwords in memory, skills or the repo.
-- She never edits `data/safe-commands.txt` or `data/safe-folders.txt`. Only the owner does.
+- She never edits `data/safe-commands.txt` or `data/safe-folders.txt`. Only the owner does. What they approve in the chat is stored apart from the lists.
 
 ## How work is done
 
@@ -34,6 +34,7 @@ These keep her tiny. Do not add anything that breaks them.
 - **Shell tool: no shell.** Commands are split on whitespace and started directly, and must match a prefix in `data/safe-commands.txt`. A line starting with `=` allows exactly that command.
 - **Options have to be allowed too** (2026-12-23). After a listed command only names and paths may follow, unless its line ends with ` *`: `du --files0-from` prints any file, and `systemctl -H` connects to another server.
 - **She reads files only in the folders of `data/safe-folders.txt`** (2026-12-23). Without that file she reads none. The check is on the real path, after symlinks.
+- **She may ask for one more command or folder** (2026-12-26), in `src/access.rs`. The owner's approval in the chat, `wren ui` or the CLI is the permission; the two lists stay untouched, and `/disallow` takes it back. Only a question or an investigation can ask, never a trigger's own job, a watch or a review. A command is allowed exactly as shown, without anything after it: wider lines are for the owner to write in the list. Refused are her own program, her data folder, secret files, the whole server, and what the server itself would not let her start or open, since allowing that would not help.
 - **Secrets are blanked out of every tool result** (2026-12-23), in `src/agent/redact.rs`: named values, passwords in URLs, private keys and keys of well-known services. It is a safety net, not a guarantee.
 - **The owner can watch her work** (2026-12-26). `src/jobs/steps.rs` reads the steps from the job's log. The model says in the `doing` argument of a tool call what it is for; without it a plain phrase does. In Telegram that is one silent message per job, changed as she goes and deleted once the answer is there. Nothing shown is made up: a step is shown only when she takes it, and the phrases in `wren ui` claim nothing.
 - **The owner sees time and cost, not jobs and turns** (2026-12-26). Job numbers stay in the CLI, which needs them. The `results` table knows which Telegram message holds which result, so replies work without a number in the text.

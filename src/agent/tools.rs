@@ -17,6 +17,8 @@ use serde_json::json;
 use super::model::ToolSpec;
 use super::redact::{REDACTED, redact};
 use super::{SECRET_ENV, truncate};
+use crate::changes::shown_path;
+use crate::suggestions::Target;
 
 /// Name of the tool that writes to a job's notes.
 pub const NOTE: &str = "note";
@@ -27,6 +29,7 @@ pub const SEARCH_JOURNAL: &str = "search_journal";
 pub const USE_SKILL: &str = "use_skill";
 pub const PROPOSE_CHANGE: &str = "propose_change";
 pub const PROPOSE_TRIGGER: &str = "propose_trigger";
+pub const PROPOSE_ACCESS: &str = "propose_access";
 
 /// The lists only the owner edits, in the data folder.
 pub const SAFE_COMMANDS: &str = "safe-commands.txt";
@@ -81,6 +84,27 @@ impl Tools {
             safe_commands: parse_safe_list(&list(SAFE_COMMANDS)),
             safe_folders: parse_safe_folders(&list(SAFE_FOLDERS)),
             secrets,
+        }
+    }
+
+    /// Adds what the owner allowed by approving a suggestion.
+    pub fn allow(&mut self, target: &Target) {
+        match target {
+            // Never read as a line of the list: a "*" in it is just a "*".
+            Target::Command(command) => self.safe_commands.push(SafeCommand {
+                words: command.split_whitespace().map(str::to_owned).collect(),
+                extra: Extra::Nothing,
+            }),
+            Target::Path(path) => {
+                // When it leads somewhere else by now, that was not approved.
+                let real = Path::new(path).canonicalize();
+                if let Ok(real) = real
+                    && shown_path(&real) == *path
+                {
+                    self.safe_folders.push(real);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -212,7 +236,7 @@ impl Tools {
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "A command on the safe list whose output changes only when \
+                        "description": "An allowed command whose output changes only when \
                             it happens. For a merge to main: \
                             git ls-remote https://github.com/me/myapp refs/heads/main"
                     },
@@ -220,7 +244,7 @@ impl Tools {
                         "type": "string",
                         "description": "What to do each time, complete in itself: you will not \
                             see this conversation then. Name the commands to run, which must be \
-                            on the safe list too, and what the owner wants to get"
+                            allowed too, and what the owner wants to get"
                     },
                     "why": {
                         "type": "string",
@@ -229,6 +253,36 @@ impl Tools {
                     }
                 },
                 "required": ["command", "task", "why"]
+            }),
+        )
+    }
+
+    /// The other extra tool of what the owner asks. The agent handles it
+    /// itself.
+    pub fn access_spec() -> ToolSpec {
+        ToolSpec::function(
+            PROPOSE_ACCESS,
+            "Ask the owner to allow one more command, or one more folder or file to read. Give \
+             either `command` or `path`. Nothing is allowed until they approve it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The exact command, with all its options and arguments. \
+                            Only one that changes nothing. For example: hermes --version"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path of the folder or file, as narrow as will do"
+                    },
+                    "why": {
+                        "type": "string",
+                        "description": "One sentence for the owner: what it shows, and what you \
+                            need it for"
+                    }
+                },
+                "required": ["why"]
             }),
         )
     }
@@ -274,10 +328,9 @@ impl Tools {
         let real = Path::new(path)
             .canonicalize()
             .map_err(|error| format!("could not open '{path}': {error}"))?;
-        if !self.safe_folders.iter().any(|safe| real.starts_with(safe)) {
+        if !self.may_read(&real) {
             return Err(format!(
-                "'{path}' is not in a folder the owner allows, so it was not read. \
-                 The owner can add its folder to {SAFE_FOLDERS}"
+                "'{path}' is not in a folder the owner allows, so it was not read"
             ));
         }
         if is_secret_file(Path::new(path)) || is_secret_file(&real) {
@@ -294,13 +347,7 @@ impl Tools {
 
     /// Runs a command, if it is on the owner's list.
     fn start(&self, command: &str) -> Result<Ran, String> {
-        if command.contains(SHELL_SYNTAX) {
-            return Err(
-                "shell syntax is not available; give one plain command with its arguments"
-                    .to_owned(),
-            );
-        }
-        let words: Vec<&str> = command.split_whitespace().collect();
+        let words = plain_words(command)?;
         if !self.is_safe(&words) {
             return Err(format!(
                 "'{command}' is not on the owner's safe list, so it was not run. \
@@ -310,7 +357,12 @@ impl Tools {
         run_command(&words, COMMAND_TIMEOUT)
     }
 
-    fn is_safe(&self, words: &[&str]) -> bool {
+    /// Whether a real path is in a folder the owner allows.
+    pub fn may_read(&self, real: &Path) -> bool {
+        self.safe_folders.iter().any(|safe| real.starts_with(safe))
+    }
+
+    pub fn is_safe(&self, words: &[&str]) -> bool {
         !words.is_empty()
             && self.safe_commands.iter().any(|safe| {
                 let Some((start, extra)) = words.split_at_checked(safe.words.len()) else {
@@ -324,6 +376,16 @@ impl Tools {
                 extra_fits && safe.words == start
             })
     }
+}
+
+/// Splits a command into words. There is no shell to understand more.
+pub fn plain_words(command: &str) -> Result<Vec<&str>, String> {
+    if command.contains(SHELL_SYNTAX) {
+        return Err(
+            "shell syntax is not available; give one plain command with its arguments".to_owned(),
+        );
+    }
+    Ok(command.split_whitespace().collect())
 }
 
 fn doing() -> serde_json::Value {

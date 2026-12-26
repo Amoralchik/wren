@@ -329,7 +329,7 @@ fn resolve(data_dir: &Path, path: &str, is_new: bool) -> Result<PathBuf, String>
 }
 
 /// The path without the prefix Windows gives to real paths.
-fn shown_path(path: &Path) -> String {
+pub fn shown_path(path: &Path) -> String {
     let path = path.to_string_lossy();
     path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
 }
@@ -372,7 +372,7 @@ fn edit(text: &str, old: &str, new: &str) -> Result<String, String> {
 }
 
 /// Characters that make a text look different from what it is.
-fn is_hidden(c: char) -> bool {
+pub fn is_hidden(c: char) -> bool {
     (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{2069}' | '\u{feff}')

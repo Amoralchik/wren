@@ -13,16 +13,17 @@ use std::time::Duration;
 use agent_loop::{Budget, Look, Outcome, Progress, Purse, Setup};
 use model::{Message, OpenAiCompatible};
 use tools::{
-    NOTE, PROPOSE_CHANGE, PROPOSE_TRIGGER, SAFE_COMMANDS, SEARCH_JOURNAL, Tools, USE_SKILL,
+    NOTE, PROPOSE_ACCESS, PROPOSE_CHANGE, PROPOSE_TRIGGER, SEARCH_JOURNAL, Tools, USE_SKILL,
     string_argument,
 };
 
+use crate::access;
 use crate::jobs::queue::{Job, Kind, Queue};
 use crate::jobs::worker;
 use crate::memory;
 use crate::settings;
 use crate::skills;
-use crate::suggestions;
+use crate::suggestions::{self, Target};
 
 const DEFAULT_API_BASE: &str = "https://openrouter.ai/api/v1";
 /// The variables that hold Wren's own secrets. Commands never inherit them,
@@ -114,8 +115,9 @@ impl Agent {
             }
         };
 
-        if may_propose_trigger(job) {
+        if from_owner(job) {
             specs.push(Tools::trigger_spec());
+            specs.push(Tools::access_spec());
         }
 
         let system_prompt = prompt::system_prompt(
@@ -161,20 +163,27 @@ impl Agent {
 }
 
 /// Only a job that the owner asked for. What a trigger, a watch or a review
-/// reads must not lead to more of them.
-fn may_propose_trigger(job: &Job) -> bool {
+/// reads must not lead to more triggers or more access.
+fn from_owner(job: &Job) -> bool {
     matches!(job.kind, Kind::Ask | Kind::Investigate)
 }
 
-/// The tools under the owner's lists as they are now.
+/// The tools under what the owner allows as of now: their two lists, and what
+/// they approved.
 pub fn load_tools(data_dir: &Path) -> Tools {
-    Tools::load(
+    let mut tools = Tools::load(
         data_dir,
         SECRET_ENV
             .iter()
             .filter_map(|name| settings::get(name))
             .collect(),
-    )
+    );
+    match Queue::open(&crate::database_path(data_dir)).and_then(|queue| access::allowed(&queue)) {
+        Ok(allowed) => allowed.iter().for_each(|(_, target)| tools.allow(target)),
+        // Too little is allowed then, never too much.
+        Err(error) => eprintln!("wren: could not look up what you allowed: {error}"),
+    }
+    tools
 }
 
 impl Agent {
@@ -204,7 +213,10 @@ impl Agent {
             PROPOSE_CHANGE if job.kind == Kind::Review => self
                 .propose_change(arguments)
                 .map(|()| "sent to the owner, who decides".to_owned()),
-            PROPOSE_TRIGGER if may_propose_trigger(job) => self
+            PROPOSE_ACCESS if from_owner(job) => self
+                .propose_access(tools, arguments)
+                .map(|()| "sent to the owner, who decides. It is not allowed yet".to_owned()),
+            PROPOSE_TRIGGER if from_owner(job) => self
                 .propose_trigger(tools, arguments)
                 .map(|()| "sent to the owner, who decides. It is not on yet".to_owned()),
             USE_SKILL => string_argument(arguments, "name").and_then(|skill| {
@@ -230,6 +242,23 @@ impl Agent {
         suggestions::suggest_change(&queue, &self.data_dir, &path, old.as_deref(), &new, &why)
     }
 
+    fn propose_access(&self, tools: &Tools, arguments: &str) -> Result<(), String> {
+        // Some models send an empty text for what they leave out.
+        let given = |key| {
+            string_argument(arguments, key)
+                .ok()
+                .filter(|text| !text.trim().is_empty())
+        };
+        let target = match (given("command"), given("path")) {
+            (Some(command), None) => Target::Command(command),
+            (None, Some(path)) => Target::Path(path),
+            _ => return Err("give either a command or a path".to_owned()),
+        };
+        let why = string_argument(arguments, "why")?;
+        let queue = Queue::open(&crate::database_path(&self.data_dir))?;
+        suggestions::suggest_access(&queue, &self.data_dir, tools, &target, &why)
+    }
+
     fn propose_trigger(&self, tools: &Tools, arguments: &str) -> Result<(), String> {
         let command = string_argument(arguments, "command")?;
         let task = string_argument(arguments, "task")?;
@@ -237,10 +266,7 @@ impl Agent {
         let queue = Queue::open(&crate::database_path(&self.data_dir))?;
         let check = |command: &str| {
             tools.check(command).map_err(|error| {
-                format!(
-                    "{error}. If it is not allowed, tell the owner which line to add to \
-                     {SAFE_COMMANDS}: ={command}"
-                )
+                format!("{error}. If it is not allowed, suggest it with `{PROPOSE_ACCESS}` first")
             })
         };
         suggestions::suggest_trigger(&queue, &check, &command, &task, &why)
@@ -320,7 +346,7 @@ mod tests {
     use std::time::Duration;
 
     use super::model::OpenAiCompatible;
-    use super::tools::{PROPOSE_TRIGGER, SEARCH_JOURNAL, Tools, USE_SKILL};
+    use super::tools::{PROPOSE_ACCESS, PROPOSE_TRIGGER, SEARCH_JOURNAL, Tools, USE_SKILL};
     use super::{Agent, Budget};
     use crate::jobs::queue::Kind;
     use crate::jobs::queue::tests::memory_queue;
@@ -342,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_owners_own_jobs_can_suggest_a_trigger() {
+    fn only_the_owners_own_jobs_can_suggest_a_trigger_or_more_access() {
         let dir = std::env::temp_dir().join(format!("wren-propose-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let arguments = r#"{"command":"git ls-remote","task":"tell me","why":"news"}"#;
@@ -352,17 +378,17 @@ mod tests {
             (Kind::Watch, "unknown tool"),
             (Kind::Review, "unknown tool"),
             // Allowed to ask, but the command is not on the list.
-            (Kind::Ask, "add to safe-commands.txt: =git ls-remote"),
-            (
-                Kind::Investigate,
-                "add to safe-commands.txt: =git ls-remote",
-            ),
+            (Kind::Ask, "suggest it with `propose_access`"),
+            (Kind::Investigate, "suggest it with `propose_access`"),
         ] {
             let id = queue.enqueue("x", kind).expect("enqueue");
             let job = queue.get(id).expect("get").expect("the job");
             let tools = Tools::load(&dir, Vec::new());
             let said = agent(&dir).call_tool(&tools, &job, PROPOSE_TRIGGER, arguments);
             assert!(said.contains(expected), "{kind:?}: {said}");
+            let said = agent(&dir).call_tool(&tools, &job, PROPOSE_ACCESS, "{}");
+            let offered = !said.contains("unknown tool");
+            assert_eq!(offered, matches!(kind, Kind::Ask | Kind::Investigate));
         }
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
