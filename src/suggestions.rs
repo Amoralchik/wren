@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{OptionalExtension, Row, params};
 
+use crate::access::Lasts;
 use crate::agent::tools::Tools;
 use crate::jobs::queue::{Queue, db};
 use crate::jobs::worker::replace;
@@ -22,6 +23,8 @@ use crate::{access, changes, notices, opening, skills, triggers};
 
 const REMEMBERED_ANSWERS: u32 = 20;
 const LISTED_ANSWERS: u32 = 20;
+/// Why a suggestion was not stored: the owner has it, or said no.
+pub const KNOWN: &str = "it was suggested before";
 const SKILL_PREFIX: &str = "skills/";
 const SERVER_PREFIX: &str = "file:";
 const TRIGGER_PREFIX: &str = "trigger: ";
@@ -62,7 +65,7 @@ impl Target {
         }
     }
 
-    fn from_label(label: &str) -> Self {
+    pub fn from_label(label: &str) -> Self {
         if let Some(path) = label.strip_prefix(SERVER_PREFIX) {
             return Self::Server(path.to_owned());
         }
@@ -188,6 +191,11 @@ impl Suggestion {
         }
     }
 
+    /// Whether it asks for a permission, which can be given for a while.
+    pub fn is_access(&self) -> bool {
+        matches!(self.target, Target::Command(_) | Target::Path(_))
+    }
+
     /// Whether the lines of `details` are marked `+` and `-`.
     pub fn is_diff(&self) -> bool {
         match self.target {
@@ -292,7 +300,7 @@ pub fn suggest_access(
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     let (target, closed) = match target {
         Target::Command(command) => {
-            let command = access::check_command(tools, command.trim(), &why)?;
+            let command = access::check_command(data_dir, tools, command.trim(), &why)?;
             (Target::Command(command), false)
         }
         Target::Path(path) => {
@@ -348,7 +356,7 @@ fn insert(
         )
         .map_err(db)?;
     if known {
-        return Err("it was suggested before".to_owned());
+        return Err(KNOWN.to_owned());
     }
     queue
         .conn
@@ -370,13 +378,16 @@ pub fn unsent(queue: &Queue) -> Result<Vec<Suggestion>, String> {
     select(queue, "status = 'waiting' AND sent = 0 ORDER BY id")
 }
 
-/// What the owner approved and did not take back, by number.
-pub fn approved(queue: &Queue) -> Result<Vec<(i64, Target)>, String> {
-    let approved = select(queue, "status = 'approved' ORDER BY id")?;
-    Ok(approved
-        .into_iter()
-        .map(|one| (one.id, one.target))
-        .collect())
+/// Shows a waiting suggestion to the owner once more.
+pub fn send_again(queue: &Queue, target: &Target) -> Result<(), String> {
+    queue
+        .conn
+        .execute(
+            "UPDATE suggestions SET sent = 0 WHERE file = ?1 AND status = 'waiting'",
+            params![target.label()],
+        )
+        .map_err(db)?;
+    Ok(())
 }
 
 /// What was suggested lately and not accepted, so it is not suggested again.
@@ -438,6 +449,18 @@ pub fn hold_files(data_dir: &Path) -> Result<LockFile, String> {
 /// Carries out the owner's word on a suggestion. Returns what happened, in
 /// words for the owner.
 pub fn judge(queue: &Queue, data_dir: &Path, id: i64, approve: bool) -> Result<String, String> {
+    judge_for(queue, data_dir, id, approve.then_some(Lasts::Always))
+}
+
+/// The same, with how long a permission lasts. `None` rejects.
+pub fn judge_for(
+    queue: &Queue,
+    data_dir: &Path,
+    id: i64,
+    approved: Option<Lasts>,
+) -> Result<String, String> {
+    let approve = approved.is_some();
+    let lasts = approved.unwrap_or(Lasts::Always);
     // Held to the end. When storing the answer fails after the file changed,
     // the suggestion still waits, and approving it again finds the change done.
     let _files = hold_files(data_dir)?;
@@ -465,12 +488,14 @@ pub fn judge(queue: &Queue, data_dir: &Path, id: i64, approve: bool) -> Result<S
             Target::Server(_) => changes::apply(queue, data_dir, &suggestion),
             // Being approved is all it takes: see `access`.
             Target::Path(_) if suggestion.base.as_deref() == Some(opening::CLOSED) => Ok(format!(
-                "Allowed. The server opens it now, and I tell you when that is done. \
-                     /allowed shows all of it, and /disallow {id} takes this back."
+                "Allowed, {}. The server opens it now, and I tell you when that is done. \
+                     /allowed shows all of it, and /disallow {id} takes this back.",
+                lasts.in_words()
             )),
             Target::Command(_) | Target::Path(_) => Ok(format!(
-                "Allowed. Ask me again, and I will use it. /allowed shows all of it, and \
-                 /disallow {id} takes this back."
+                "Allowed, {}. Ask me again, and I will use it. /allowed shows all of it, and \
+                 /disallow {id} takes this back.",
+                lasts.in_words()
             )),
             Target::Memory(_) | Target::Skill(_) => save(data_dir, &suggestion),
         };
@@ -488,11 +513,17 @@ pub fn judge(queue: &Queue, data_dir: &Path, id: i64, approve: bool) -> Result<S
         };
         ("rejected", said.to_owned())
     };
+    let kept = lasts.as_str().filter(|_| approve && suggestion.is_access());
+    let chat = match lasts {
+        Lasts::Chat if kept.is_some() => queue.open_conversation()?,
+        _ => None,
+    };
     queue
         .conn
         .execute(
-            "UPDATE suggestions SET status = ?2, judged_at = unixepoch() WHERE id = ?1",
-            params![id, status],
+            "UPDATE suggestions SET status = ?2, judged_at = unixepoch(), lasts = ?3, chat = ?4
+             WHERE id = ?1",
+            params![id, status, kept, chat],
         )
         .map_err(db)?;
     // Only now, since root looks up what is approved. A failure is made up for

@@ -29,7 +29,7 @@ sudo install -m 644 docs/wren.service /etc/systemd/system/wren.service
 
 `safe-commands.txt` lists the commands she may run, and `safe-folders.txt` the folders she may read. Without them she can do neither. Both stay owned by root, so she can read them but not write to them. Edit them to taste; changes apply to the next job.
 
-You can also allow more from the chat. Ask her for something she may not do, such as "check the version of hermes", and she suggests the exact command or the folder, with buttons. What you approve is kept in her database, and your two lists stay as they are. `/allowed` shows it, and `/disallow 12` takes number 12 back. She cannot judge whether a command is harmless, so approve only what you know changes nothing.
+You can also allow more from the chat. Ask her for something she may not do, such as "check the version of hermes", and she suggests the exact command or the folder, with buttons. What you approve is kept in her database, and your two lists stay as they are. You choose for how long: once, for this conversation, or always. You can also start it yourself, with `/allow run git --version` or `/allow read /srv/myapp`. When she is refused something, ask her how to allow it: she gives you that line to send back. `/allowed` shows it all, and `/disallow 12` takes number 12 back. She cannot judge whether a command is harmless, so approve only what you know changes nothing.
 
 This does not open what the server keeps closed to her user. When a folder is out of her reach, such as one in the home folder of another user, she gives you the commands that open it. With [section 12](#12-open-folders-from-the-chat), your approval does that instead. The commands let her read that folder, with everything in it, also after an update:
 
@@ -248,6 +248,8 @@ sudo install -m 644 docs/wren-open.path docs/wren-open.service /etc/systemd/syst
 sudo systemctl daemon-reload
 sudo systemctl enable --now wren-open.path
 ```
+
+She knows this list, so you can ask "which version of myapp is this?" without giving her the path.
 
 **Name as little as will do.** You approve each folder, but a separate service that runs as root carries that out, and it has to believe her that you did. So whoever takes over Wren could read what is in the folders you name, without you. Outside of them, nothing changes.
 

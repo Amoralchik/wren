@@ -17,10 +17,11 @@ use tools::{
     string_argument,
 };
 
-use crate::access;
+use crate::access::{self, Lasts};
 use crate::jobs::queue::{Job, Kind, Queue};
 use crate::jobs::worker;
 use crate::memory;
+use crate::opening;
 use crate::settings;
 use crate::skills;
 use crate::suggestions::{self, Target};
@@ -97,7 +98,7 @@ impl Agent {
         purse: &Purse,
     ) -> Result<Outcome, String> {
         let log = |line: &str| worker::log(&self.data_dir, job.id, line);
-        let tools = self.tools();
+        let tools = load_tools_for(&self.data_dir, job);
         let mut specs = Tools::specs();
         specs.push(Tools::journal_spec());
         let skills = skills::for_prompt(&self.data_dir);
@@ -120,11 +121,11 @@ impl Agent {
             specs.push(Tools::access_spec());
         }
 
-        let system_prompt = prompt::system_prompt(
-            job.kind,
-            now,
-            &(memory::for_prompt(&self.data_dir) + &skills),
-        );
+        let mut known = memory::for_prompt(&self.data_dir) + &skills;
+        if from_owner(job) {
+            known += &opening::for_prompt(&self.data_dir);
+        }
+        let system_prompt = prompt::system_prompt(job.kind, now, &known);
         let progress = match worker::load_progress(&self.data_dir, job.id) {
             Some(mut progress) => {
                 log(&format!("going on after {} model call(s)", progress.turns));
@@ -179,9 +180,29 @@ pub fn load_tools(data_dir: &Path) -> Tools {
             .collect(),
     );
     match Queue::open(&crate::database_path(data_dir)).and_then(|queue| access::allowed(&queue)) {
-        Ok(allowed) => allowed.iter().for_each(|(_, target)| tools.allow(target)),
+        Ok(allowed) => allowed
+            .iter()
+            .filter(|one| one.lasts == Lasts::Always)
+            .for_each(|one| tools.allow(&one.target)),
         // Too little is allowed then, never too much.
         Err(error) => eprintln!("wren: could not look up what you allowed: {error}"),
+    }
+    tools
+}
+
+/// The same, with what the owner allowed for this job or its conversation.
+fn load_tools_for(data_dir: &Path, job: &Job) -> Tools {
+    let mut tools = load_tools(data_dir);
+    // Nobody is there to ask for these when a watch or a trigger runs.
+    if from_owner(job) {
+        let found = Queue::open(&crate::database_path(data_dir))
+            .and_then(|queue| access::allowed_for(&queue, job.id));
+        match found {
+            Ok(allowed) => allowed.iter().for_each(|one| {
+                tools.allow_for_now(one.id, one.lasts == Lasts::Once, &one.target);
+            }),
+            Err(error) => eprintln!("wren: could not look up what you allowed: {error}"),
+        }
     }
     tools
 }
@@ -225,9 +246,29 @@ impl Agent {
             }),
             SEARCH_JOURNAL => string_argument(arguments, "words")
                 .map(|words| memory::search_journal(&self.data_dir, &words)),
-            _ => tools.run(name, arguments),
+            _ => self.use_up(tools, job, name, arguments).and_then(|()| {
+                tools.run(name, arguments).map_err(|error| {
+                    match access::way_to_allow(&self.data_dir, tools, name, arguments) {
+                        Some(way) => format!("{error}. {way}"),
+                        None => error,
+                    }
+                })
+            }),
         };
         tools.presentable(result.unwrap_or_else(|error| format!("error: {error}")))
+    }
+
+    /// Notes that this job uses a one-time permission, before it does.
+    fn use_up(&self, tools: &Tools, job: &Job, name: &str, arguments: &str) -> Result<(), String> {
+        let Some(id) = tools.uses_up(name, arguments) else {
+            return Ok(());
+        };
+        let queue = Queue::open(&crate::database_path(&self.data_dir))?;
+        if access::use_once(&queue, id, job.id)? {
+            Ok(())
+        } else {
+            Err("this was allowed once, and that is used up".to_owned())
+        }
     }
 
     fn propose_change(&self, arguments: &str) -> Result<(), String> {

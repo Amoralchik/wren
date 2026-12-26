@@ -72,7 +72,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
         Screen::Memory => {
             draw_memory(frame, app, body);
-            " Up/Down choose  A approve  X reject  PgUp/PgDn scroll  Tab settings  Ctrl+C quit"
+            " Up/Down choose  A approve  O allow once  X reject  PgUp/PgDn scroll  Tab settings  Ctrl+C quit"
         }
         Screen::Settings => {
             draw_settings(frame, app, body);

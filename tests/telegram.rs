@@ -415,7 +415,20 @@ fn version_check(body: &str) -> Value {
         }]})
     };
     let message = match last["content"].as_str().filter(|_| last["role"] == "tool") {
+        // She hands on the line that the refusal came with.
+        None if last["content"]
+            .as_str()
+            .is_some_and(|asked| asked.starts_with("how can I")) =>
+        {
+            let earlier = request["messages"].to_string();
+            let line = earlier.split("in the chat:\\n").last().expect("a line");
+            let line = line.split(['"', '\\']).next().expect("a line");
+            json!({"role": "assistant", "content": format!("Send me this:\n```\n{line}\n```")})
+        }
         None => call("shell", json!({"command": "git --version"})),
+        Some(result) if body.contains("only try it") => {
+            json!({"role": "assistant", "content": format!("I got: {result}")})
+        }
         Some(result) if result.contains("not on the owner's safe list") => call(
             "propose_access",
             json!({"command": "git --version", "why": "It shows the version."}),
@@ -1263,6 +1276,91 @@ fn a_command_can_be_allowed_from_the_chat() {
     fake.wait_for("the end", said("1 is no longer allowed."));
 
     drop(daemon);
+    std::fs::remove_dir_all(&data_dir).expect("clean up");
+}
+
+/// The owner's own way: refused, asks how, sends the line back, chooses for
+/// how long, and asks again.
+#[test]
+fn a_line_sent_back_to_her_gives_permission_for_as_long_as_chosen() {
+    let data_dir = temp_data_dir("allow");
+    let fake = Fake::start();
+    let daemon = fake.daemon(&data_dir);
+    let database = data_dir.join("wren.db");
+    let mut update = 0;
+    // Sends a message, and returns all that came back until `expected` did.
+    let mut say = |text: &str, expected: &str| {
+        update += 1;
+        fake.change(|world| world.sent.clear());
+        match text.strip_prefix("press ") {
+            None => fake.message(update, OWNER, text),
+            Some(data) => fake.change(|world| {
+                world.updates.push(json!({
+                    "update_id": update,
+                    "callback_query": {
+                        "id": "x", "from": {"id": OWNER}, "data": data,
+                        "message": {"message_id": 77, "chat": {"id": OWNER}, "text": "?"},
+                    },
+                }));
+            }),
+        }
+        fake.wait_for(expected, |world| {
+            world.sent.iter().any(|(_, body)| body.contains(expected))
+        });
+        let world = fake.world.lock().expect("lock");
+        let all: Vec<_> = world.sent.iter().map(|(_, body)| body.as_str()).collect();
+        all.join("\n")
+    };
+    let ask = "only try it: the version of git?";
+    let refused = "not on the owner's safe list";
+    let line = "/allow run git --version";
+
+    // Refused, and she knows the way.
+    say(ask, refused);
+    let told = say("how can I allow the version of git?", "Send me this");
+    assert!(told.contains(line), "{told}");
+    // Sent back, she asks for how long.
+    let asked = say(line, "For how long?\"");
+    for button in [
+        "memory 1 once",
+        "memory 1 chat",
+        "memory 1 yes",
+        "memory 1 no",
+    ] {
+        assert!(asked.contains(button), "{asked}");
+    }
+    say(ask, refused);
+
+    // Once is for one answer.
+    say("press memory 1 once", "Allowed, once.");
+    say(ask, "git version");
+    say(ask, refused);
+
+    // For the conversation, until it ends.
+    say(line, "For how long?\"");
+    say("press memory 2 chat", "Allowed, for this conversation.");
+    say(ask, "git version");
+    say(ask, "git version");
+    say("/new", "new conversation");
+    say(ask, refused);
+
+    // Always, until it is taken back.
+    say(line, "For how long?\"");
+    say("press memory 3 yes", "Allowed, always.");
+    say(ask, "git version");
+    say("/new", "new conversation");
+    say(ask, "git version");
+    say("/disallow 3", "no longer allowed");
+    say(ask, refused);
+
+    let database = rusqlite::Connection::open(database).expect("database");
+    wait_for_row(
+        &database,
+        "the end of all three",
+        "suggestions WHERE (SELECT count(*) FROM suggestions WHERE status = 'removed') = 3",
+    );
+    drop(daemon);
+    drop(database);
     std::fs::remove_dir_all(&data_dir).expect("clean up");
 }
 
