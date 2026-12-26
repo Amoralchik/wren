@@ -13,6 +13,8 @@ use super::service::State;
 use super::{App, Screen};
 use crate::agent::tools::{SAFE_COMMANDS, SAFE_FOLDERS};
 use crate::jobs::queue::{DONE, FAILED, Job, Kind as JobKind, RUNNING};
+use crate::jobs::steps::Step;
+use crate::markup::{self, Row};
 use crate::memory::File;
 use crate::settings::{FIELDS, Kind};
 use crate::skills;
@@ -24,6 +26,23 @@ const SIDEBAR_WIDTH: u16 = 28;
 const MIN_WIDTH_FOR_SIDEBAR: u16 = 76;
 const MAX_INPUT_ROWS: usize = 6;
 const LABEL_WIDTH: usize = 25;
+/// The steps of a running job that fit without pushing the chat away.
+const SHOWN_STEPS: usize = 8;
+/// One half of a blink.
+const BLINK_MILLIS: u128 = 500;
+/// How many blinks a phrase stays.
+const PHRASE_BEATS: usize = 12;
+/// What she says while she thinks. They claim nothing about the work.
+const PHRASES: [&str; 8] = [
+    "Tilting her head",
+    "Hopping closer",
+    "Following a trail",
+    "Listening closely",
+    "Turning over leaves",
+    "Gathering twigs",
+    "Pecking away at it",
+    "Flitting from branch to branch",
+];
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [header, notice, body, keys] = Layout::vertical([
@@ -87,9 +106,16 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         tab(" Settings ", Screen::Settings),
         "  ".into(),
     ];
+    let working = match app.running {
+        0 => String::new(),
+        1 => ", working on 1 thing".to_owned(),
+        count => format!(", working on {count} things"),
+    };
     match &app.daemon {
-        State::Own => line.push("● running while this window is open".fg(Color::Green)),
-        State::External => line.push("● running in the background".fg(Color::Green)),
+        State::Own => {
+            line.push(format!("● awake while this window is open{working}").fg(Color::Green));
+        }
+        State::External => line.push(format!("● awake{working}").fg(Color::Green)),
         State::Stopped(problem) => {
             line.push("○ stopped".fg(Color::Red));
             if let Some(problem) = problem {
@@ -210,7 +236,11 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     };
     let mut lines = vec![row("+", "New chat", app.chat.is_none())];
     lines.extend(app.chats.iter().map(|chat| {
-        let mark = if chat.busy { "●" } else { " " };
+        let mark = match (chat.busy, beat(app) % 2) {
+            (false, _) => " ",
+            (true, 0) => "●",
+            (true, _) => "○",
+        };
         row(mark, &chat.title, app.chat == Some(chat.id))
     }));
 
@@ -232,7 +262,11 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
     let width = usize::from(area.width.saturating_sub(2));
     let mut lines = Vec::new();
     for job in &app.jobs {
-        add_job(&mut lines, job, app.activity.as_deref(), &app.daemon, width);
+        add_job(&mut lines, job, &app.daemon, width);
+        if job.status == RUNNING {
+            let steps = app.steps.get(&job.id).map_or(&[][..], Vec::as_slice);
+            add_work(&mut lines, job, steps, beat(app), width);
+        }
     }
     if lines.is_empty() {
         lines.push(Line::styled(
@@ -265,13 +299,72 @@ fn draw_messages(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(Paragraph::new(lines), inside);
 }
 
-fn add_job(
-    lines: &mut Vec<Line<'static>>,
-    job: &Job,
-    activity: Option<&str>,
-    daemon: &State,
-    width: usize,
-) {
+/// Counts up twice a second, for all that moves.
+fn beat(app: &App) -> usize {
+    usize::try_from(app.opened.elapsed().as_millis() / BLINK_MILLIS).unwrap_or(0)
+}
+
+/// What a running job did so far, and a sign of life.
+fn add_work(lines: &mut Vec<Line<'static>>, job: &Job, steps: &[Step], beat: usize, width: usize) {
+    let on = beat.is_multiple_of(2);
+    let hidden = steps.len().saturating_sub(SHOWN_STEPS);
+    if hidden > 0 {
+        lines.push(Line::styled(format!("  {hidden} earlier steps"), DIM));
+    }
+    for step in &steps[hidden..] {
+        let mark = if step.found.is_some() || on {
+            "● "
+        } else {
+            "○ "
+        };
+        lines.push(Line::from(vec![
+            Span::styled(mark, ACCENT),
+            shorten(&step.doing, width.saturating_sub(2)).into(),
+        ]));
+        let found = step.found.as_deref().unwrap_or_default();
+        let detail = match (step.what.as_str(), found) {
+            ("", _) => continue,
+            (what, "") => what.to_owned(),
+            (what, found) => format!("{what}  → {found}"),
+        };
+        let detail = shorten(&detail, width.saturating_sub(4));
+        lines.push(Line::styled(format!("  └ {detail}"), DIM));
+    }
+    if !steps.is_empty() {
+        lines.push(Line::default());
+    }
+    let turn = beat / PHRASE_BEATS + usize::try_from(job.id).unwrap_or(0);
+    lines.push(Line::from(vec![
+        Span::styled(PHRASES[turn % PHRASES.len()], Color::Magenta),
+        // The tail of the wren in the logo.
+        Span::styled(if on { "▌ " } else { "  " }, ACCENT),
+        Span::styled(job.used(), DIM),
+    ]));
+    lines.push(Line::default());
+}
+
+/// The rows of an answer. One that is all bold, such as a title, stays so.
+fn answer_rows(answer: &str) -> Vec<(String, Style)> {
+    let row = |row| match row {
+        Row::Block(text) => {
+            let text = format!("  {}", text.replace('\n', "\n  "));
+            (text, Style::new().fg(Color::Yellow))
+        }
+        Row::Text(spans) => {
+            let bold = spans.iter().all(|(style, _)| *style == markup::Style::Bold);
+            let style = if bold {
+                Style::new().add_modifier(Modifier::BOLD)
+            } else {
+                Style::new()
+            };
+            (spans.into_iter().map(|(_, text)| text).collect(), style)
+        }
+    };
+    markup::rows(answer).into_iter().map(row).collect()
+}
+
+/// A question, and what came of it unless it is still being worked on.
+fn add_job(lines: &mut Vec<Line<'static>>, job: &Job, daemon: &State, width: usize) {
     let mut add = |text: &str, style: Style| {
         lines.extend(
             wrap(text, width)
@@ -296,8 +389,10 @@ fn add_job(
     match job.status.as_str() {
         DONE => {
             let answer = job.answer.as_deref().unwrap_or_default().trim();
-            if !answer.is_empty() {
-                add(answer, Style::new());
+            for (text, style) in answer_rows(answer) {
+                for row in wrap_item(&text, width) {
+                    add(&row, style);
+                }
             }
             if !note.is_empty() {
                 add(
@@ -305,15 +400,8 @@ fn add_job(
                     Style::new().fg(Color::Yellow),
                 );
             }
-            add(
-                &format!(
-                    "job {}, {} model call(s), ${:.4}",
-                    job.id,
-                    job.turns.unwrap_or(0),
-                    job.cost_usd.unwrap_or(0.0)
-                ),
-                DIM,
-            );
+            add("", DIM);
+            add(&job.used(), DIM);
         }
         FAILED => {
             add(&format!("Failed: {note}"), Style::new().fg(Color::Red));
@@ -321,17 +409,7 @@ fn add_job(
                 add(&hint, DIM);
             }
         }
-        RUNNING => {
-            let doing = activity.map_or_else(
-                || "thinking...".to_owned(),
-                |activity| format!("working: {activity}"),
-            );
-            add(&doing, DIM);
-            if let (true, Some(turns)) = (job.kind.is_long(), job.turns) {
-                let cost = job.cost_usd.unwrap_or(0.0);
-                add(&format!("{turns} step(s) so far, ${cost:.4}"), DIM);
-            }
-        }
+        RUNNING => return,
         _ if matches!(daemon, State::Stopped(_)) => {
             add(
                 "waiting: she is stopped, press Ctrl+R to start her",
@@ -561,6 +639,23 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// The same, but the rest of a list item goes under its text.
+fn wrap_item(text: &str, width: usize) -> Vec<String> {
+    let mark = match text.split_once("• ") {
+        Some((indent, _)) if indent.trim().is_empty() => format!("{indent}• "),
+        _ => return wrap(text, width),
+    };
+    let rows = wrap(
+        &text[mark.len()..],
+        width.saturating_sub(mark.width()).max(1),
+    );
+    let under = " ".repeat(mark.width());
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, row)| format!("{}{row}", if index == 0 { &mark } else { &under }))
+        .collect()
+}
+
 /// Screen positions fit in 16 bits; anything larger is off screen anyway.
 fn cells(count: usize) -> u16 {
     u16::try_from(count).unwrap_or(u16::MAX)
@@ -568,7 +663,7 @@ fn cells(count: usize) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::{mask, shorten, wrap};
+    use super::{mask, shorten, wrap, wrap_item};
 
     #[test]
     fn wraps_between_words_and_keeps_the_layout() {
@@ -578,6 +673,13 @@ mod tests {
         assert_eq!(wrap("日本語", 4), ["日本", "語"]);
         assert_eq!(wrap("", 5), [""]);
         assert_eq!(wrap("red \u{1b}[31m", 20), ["red [31m"]);
+    }
+
+    #[test]
+    fn a_list_item_stays_under_its_mark() {
+        assert_eq!(wrap_item("• one two", 6), ["• one", "  two"]);
+        assert_eq!(wrap_item("  • one two", 8), ["  • one", "    two"]);
+        assert_eq!(wrap_item("one • two", 5), ["one •", "two"]);
     }
 
     #[test]

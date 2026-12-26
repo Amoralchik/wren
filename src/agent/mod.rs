@@ -136,7 +136,9 @@ impl Agent {
         };
 
         let run_tool = |name: &str, arguments: &str| {
-            log(&format!("tool {name} {arguments}"));
+            // The owner sees these lines, and looking back sends them out.
+            let shown = tools.presentable(arguments.to_owned());
+            log(&format!("tool {name} {shown}"));
             let result = self.call_tool(&tools, job, name, arguments);
             log(&format!(
                 "result {}",
