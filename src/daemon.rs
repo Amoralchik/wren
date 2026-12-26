@@ -208,7 +208,7 @@ fn reflect(queue: &Queue, agent: &Agent, data_dir: &Path, job: &Job) -> Result<(
         .into_iter()
         .map(|suggestion| suggestion.summary())
         .collect();
-    let earlier = queue.earlier_in_chat(job.id)?;
+    let earlier = queue.earlier_in_chat(job.id, &|id| worker::load_notes(data_dir, id))?;
     let outcome = agent.reflect(
         job,
         &earlier,
@@ -254,7 +254,7 @@ fn question(queue: &Queue, data_dir: &Path, job: &Job) -> Result<String, String>
         return review::question(queue, data_dir, job);
     }
     let Some(watch_id) = job.watch_id else {
-        return Ok(job.request.clone());
+        return Ok(job.question());
     };
     watches::get(queue, watch_id)?
         .map(|watch| watch.question())
@@ -285,7 +285,7 @@ fn run_job(queue: &Queue, agent: &Agent, data_dir: &Path, job: &Job) -> Result<O
             log("everything looks as it did, so the model was not asked");
             return Ok(watches::unchanged());
         }
-        let earlier = queue.earlier_in_chat(job.id)?;
+        let earlier = queue.earlier_in_chat(job.id, &|id| worker::load_notes(data_dir, id))?;
         let purse = Purse {
             closed: &|| closed(queue),
             spent: &|cost| spent(queue, data_dir, job, false, cost),

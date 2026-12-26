@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::agent::truncate;
-use crate::jobs::queue::{FAILED, Job, Kind, Queue, RUNNING, after_command};
+use crate::jobs::queue::{FAILED, Job, Kind, Queue, RUNNING, Replied, after_command};
 use crate::memory;
 use crate::notices;
 use crate::settings;
@@ -44,7 +44,13 @@ const STATUS_JOBS: u32 = 5;
 const APPROVE: &str = "yes";
 const REJECT: &str = "no";
 
-const HELP: &str = "Send me a question about the server and I will look into it and report back.\n\n\
+/// How much of an answer that went as a file is quoted.
+const MAX_QUOTED_CHARS: usize = 4000;
+
+const HELP: &str = "Send me a question about the server and I will look into it and report back. \
+    I remember our conversation until you send /new, or are quiet for 6 hours. \
+    Reply to one of my messages to ask about it.\n\n\
+    /new - start a new conversation\n\
     /investigate <task> - a long, thorough look that ends in a report\n\
     /watch every 30m <what> - tell you when it changes. Also: every 2h, daily 08:00, or cron\n\
     /watches - what is being watched\n\
@@ -134,6 +140,41 @@ struct Incoming {
     chat: Party,
     #[serde(default)]
     text: Option<String>,
+    /// What a file has instead of a text.
+    #[serde(default)]
+    caption: Option<String>,
+    #[serde(default)]
+    document: Option<Document>,
+    #[serde(default)]
+    reply_to_message: Option<Box<Incoming>>,
+    /// The part of that message which the owner picked, if any.
+    #[serde(default)]
+    quote: Option<Quote>,
+}
+
+#[derive(Deserialize)]
+struct Document {
+    #[serde(default)]
+    file_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Quote {
+    text: String,
+}
+
+impl Incoming {
+    /// The job that this message is the result of: from the name of the file,
+    /// or from the last line of the text. See `send_result` and `summary`.
+    fn job(&self) -> Option<i64> {
+        if let Some(document) = &self.document {
+            let name = document.file_name.as_deref()?;
+            return name.strip_prefix("job-")?.strip_suffix(".md")?.parse().ok();
+        }
+        let last = self.text.as_deref()?.lines().last()?;
+        let (number, _) = last.strip_prefix("[job ")?.split_once(',')?;
+        number.parse().ok()
+    }
 }
 
 /// A user or a chat. In a private chat both have the same ID.
@@ -146,6 +187,7 @@ struct Party {
 enum Action<'a> {
     Ignore,
     Help,
+    New,
     Status,
     Spending,
     Update,
@@ -172,6 +214,7 @@ fn action(owner_id: i64, message: &Incoming) -> Action<'_> {
     match message.text.as_deref().map(str::trim) {
         None | Some("") => Action::NotText,
         Some("/start" | "/help") => Action::Help,
+        Some("/new") => Action::New,
         Some("/status") => Action::Status,
         Some("/spending") => Action::Spending,
         Some("/update") => Action::Update,
@@ -287,6 +330,11 @@ impl Telegram {
                 return Ok(());
             }
             Action::Help => HELP.to_owned(),
+            Action::New => {
+                queue.end_conversation()?;
+                "This is a new conversation. Reply to an older answer to go back to that one."
+                    .to_owned()
+            }
             Action::NotText => "I can only read text messages for now.".to_owned(),
             // Sent again after a restart, this could add the same watch twice.
             // That is easy to see and undo, so it is not worth a safeguard.
@@ -309,7 +357,8 @@ impl Telegram {
             Action::Update => update::request(&self.data_dir),
             Action::Status => status(&queue.list(STATUS_JOBS)?),
             Action::Job(kind, request) => {
-                match queue.enqueue_message(request, message.message_id, kind)? {
+                let replied = replied(queue, message)?;
+                match queue.enqueue_message(request, message.message_id, kind, replied.as_ref())? {
                     Some(id) if kind.is_long() => {
                         format!("Job {id} queued. This can take a while; you get a report.")
                     }
@@ -635,6 +684,30 @@ fn reply_parameters(message_id: i64) -> Value {
     json!({"message_id": message_id, "allow_sending_without_reply": true})
 }
 
+/// What the owner replies to, if this is a reply.
+fn replied(queue: &Queue, message: &Incoming) -> Result<Option<Replied>, String> {
+    let Some(to) = &message.reply_to_message else {
+        return Ok(None);
+    };
+    let job = to.job();
+    let text = if let Some(quote) = &message.quote {
+        quote.text.clone()
+    } else if let Some(text) = &to.text {
+        text.clone()
+    } else {
+        // The answer is in the file, and all of it is in the database.
+        let answer = match job {
+            Some(id) => queue.get(id)?.and_then(|job| job.answer),
+            None => None,
+        };
+        answer.map_or_else(
+            || to.caption.clone().unwrap_or_default(),
+            |answer| truncate(&answer, MAX_QUOTED_CHARS),
+        )
+    };
+    Ok((job.is_some() || !text.is_empty()).then_some(Replied { job, text }))
+}
+
 /// One or two lines on how the job went, to go under its answer.
 fn summary(job: &Job) -> String {
     let note = truncate(job.note.as_deref().unwrap_or_default(), MAX_NOTE_CHARS);
@@ -749,11 +822,36 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_finds_the_job_it_is_about() {
+        let job = |message| {
+            serde_json::from_value::<Incoming>(message)
+                .expect("a valid message")
+                .job()
+        };
+        let text = |text: &str| job(json!({"message_id": 1, "chat": {"id": 1}, "text": text}));
+        assert_eq!(
+            text("40% full\n\n[job 12, turns: 2, cost: $0.0100]"),
+            Some(12)
+        );
+        assert_eq!(text("It said [job 3, turns: 1]\n\nand more"), None);
+        assert_eq!(text("The site is down.\n\n[watch 3: is it up?]"), None);
+        let file = |name: &str| {
+            job(json!({
+                "message_id": 1, "chat": {"id": 1}, "caption": "The answer is in the file.",
+                "document": {"file_name": name, "file_id": "x"},
+            }))
+        };
+        assert_eq!(file("job-7.md"), Some(7));
+        assert_eq!(file("suggestion-7.md"), None);
+    }
+
+    #[test]
     fn commands_and_messages_without_text() {
         let cases = [
             (Some("/start"), Action::Help),
             (Some("/help"), Action::Help),
             (Some("/status"), Action::Status),
+            (Some("/new"), Action::New),
             (Some("/watches"), Action::Watches),
             (Some("/update"), Action::Update),
             (Some("/memory"), Action::Memory),

@@ -68,6 +68,14 @@ impl Fake {
         }));
     }
 
+    fn reply(&self, id: i64, text: &str, to: &Value) {
+        self.message(id, OWNER, text);
+        self.change(|world| {
+            let update = world.updates.last_mut().expect("the message");
+            update["message"]["reply_to_message"] = to.clone();
+        });
+    }
+
     fn change(&self, change: impl FnOnce(&mut World)) {
         change(&mut self.world.lock().expect("lock"));
     }
@@ -342,6 +350,15 @@ fn model(body: &str, world: &Mutex<World>) -> Value {
         // She can only know this from the system prompt.
         let known = body.contains("remember about the owner:\\n- Lives in Springfield");
         format!("known: {known}")
+    } else if body.contains("what do you see") {
+        // All that came before the question, without the system prompt.
+        let request: Value = serde_json::from_str(body).expect("json");
+        let messages = request["messages"].as_array().expect("messages");
+        let seen: Vec<_> = messages[1..]
+            .iter()
+            .map(|message| message["content"].as_str().expect("text"))
+            .collect();
+        format!("seen: {}", seen.join(" | "))
     } else if body.contains("long report") {
         "é".repeat(5000)
     } else {
@@ -404,6 +421,55 @@ fn a_message_from_the_owner_comes_back_as_a_report() {
             .sent
             .iter()
             .any(|(_, body)| body.contains("1 done: how full is the disk?"))
+    });
+
+    drop(daemon);
+    std::fs::remove_dir_all(&data_dir).expect("clean up");
+}
+
+#[test]
+fn follow_ups_and_replies_are_understood() {
+    let data_dir = temp_data_dir("conversation");
+    let fake = Fake::start();
+    let daemon = fake.daemon(&data_dir);
+    let said = |text: &'static str| {
+        move |world: &World| world.sent.iter().any(|(_, body)| body.contains(text))
+    };
+    fake.message(1, OWNER, "how full is the disk?");
+    fake.wait_for("the answer", |world| answers(world) == 1);
+    fake.message(2, OWNER, "what do you see?");
+    fake.wait_for(
+        "the follow-up",
+        said("seen: how full is the disk? | 40% full | what do you see?"),
+    );
+
+    fake.message(3, OWNER, "/new");
+    fake.message(4, OWNER, "now what do you see?");
+    fake.wait_for("a fresh start", said("seen: now what do you see?"));
+
+    // To an alert, which is no question of the owner.
+    let alert = json!({
+        "message_id": 90, "from": {"id": 1}, "chat": {"id": OWNER},
+        "text": "The site is down.",
+    });
+    fake.message(5, OWNER, "/new");
+    fake.reply(6, "so what do you see?", &alert);
+    fake.wait_for(
+        "the quote",
+        said("seen: I reply to this message:\\n> The site is down.\\n\\nso what do you see?"),
+    );
+
+    // To the file with the first answer, which goes back to its conversation.
+    let file = json!({
+        "message_id": 91, "from": {"id": 1}, "chat": {"id": OWNER},
+        "caption": "in the file", "document": {"file_name": "job-1.md", "file_id": "x"},
+    });
+    fake.reply(7, "and here, what do you see?", &file);
+    fake.wait_for("the old conversation", |world| {
+        world.sent.iter().any(|(_, body)| {
+            body.contains("seen: how full is the disk? | 40% full | what do you see?")
+                && body.contains("> 40% full\\n\\nand here, what do you see?")
+        })
     });
 
     drop(daemon);

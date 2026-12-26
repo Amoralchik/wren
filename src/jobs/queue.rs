@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 /// What changed after phase 2, in order. `PRAGMA user_version` counts how
 /// many of them a database already has.
-const UPGRADES: [&str; 11] = [
+const UPGRADES: [&str; 12] = [
     // Jobs that came in as a Telegram message.
     "ALTER TABLE jobs ADD COLUMN message_id INTEGER;
      ALTER TABLE jobs ADD COLUMN delivered_at INTEGER;",
@@ -112,18 +112,26 @@ const UPGRADES: [&str; 11] = [
      ALTER TABLE watches ADD COLUMN looked_day TEXT;",
     // Reviews that nobody asked for, which can wait for new money.
     "ALTER TABLE jobs ADD COLUMN scheduled INTEGER NOT NULL DEFAULT 0;",
+    // Conversations in Telegram: the message a question replies to, and the
+    // last job before the owner asked for a new conversation.
+    "ALTER TABLE jobs ADD COLUMN quoted TEXT;
+     CREATE TABLE conversation (starts_after INTEGER NOT NULL);
+     INSERT INTO conversation VALUES (0);",
 ];
 
 /// How much of a chat the model gets to see again.
 const REMEMBERED_JOBS: u32 = 10;
 const REMEMBERED_CHARS: u32 = 4_000;
 const LISTED_CHATS: u32 = 100;
+/// After this long without a word, a Telegram message starts a new
+/// conversation: old topics would only cost money and mix in.
+const CONVERSATION_SECONDS: i64 = 6 * 60 * 60;
 
 const REQUEST_PREVIEW_CHARS: usize = 60;
 
 const COLUMNS: &str = "id, request, status, answer, note, turns, cost_usd, attempts, \
     datetime(created_at, 'unixepoch'), datetime(started_at, 'unixepoch'), \
-    datetime(finished_at, 'unixepoch'), kind, watch_id";
+    datetime(finished_at, 'unixepoch'), kind, watch_id, quoted";
 
 /// The text after a command such as `/watch`, when the message is one.
 pub fn after_command<'a>(text: &'a str, command: &str) -> Option<&'a str> {
@@ -191,6 +199,27 @@ pub struct Job {
     pub finished_at: Option<String>,
     /// The watch this job checks.
     pub watch_id: Option<i64>,
+    /// The message this one replies to.
+    pub quoted: Option<String>,
+}
+
+/// The message that the owner replies to in Telegram.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replied {
+    /// The job it is the result of, when that is known.
+    pub job: Option<i64>,
+    pub text: String,
+}
+
+/// A question with the message it replies to, marked as a quote.
+fn with_quote(request: &str, quoted: Option<&str>) -> String {
+    match quoted {
+        Some(quoted) => format!(
+            "I reply to this message:\n> {}\n\n{request}",
+            quoted.trim().replace('\n', "\n> ")
+        ),
+        None => request.to_owned(),
+    }
 }
 
 impl Job {
@@ -214,7 +243,13 @@ impl Job {
                 _ => Kind::Ask,
             },
             watch_id: row.get(12)?,
+            quoted: row.get(13)?,
         })
+    }
+
+    /// What the owner asks, with the message it is about.
+    pub fn question(&self) -> String {
+        with_quote(&self.request, self.quoted.as_deref())
     }
 
     /// How to go on with a failed long job, which is too much work to
@@ -251,7 +286,22 @@ impl Job {
     }
 }
 
-/// A conversation in `wren ui`. Its ID is the ID of its first job.
+/// Stands in for the answer of a job that is waiting or running.
+fn unfinished(id: i64, notes: &str) -> String {
+    let notes = notes.trim();
+    if notes.is_empty() {
+        return format!("[Job {id} is not finished yet.]");
+    }
+    // The latest notes say most about how it is going.
+    let skipped = notes
+        .chars()
+        .count()
+        .saturating_sub(REMEMBERED_CHARS as usize);
+    let latest: String = notes.chars().skip(skipped).collect();
+    format!("[Job {id} is not finished yet. My notes so far:\n{latest}]")
+}
+
+/// A conversation in `wren ui` or Telegram. Its ID is the ID of its first job.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chat {
     pub id: i64,
@@ -442,21 +492,36 @@ impl Queue {
         Ok(jobs)
     }
 
-    /// The latest answered questions before this job in its chat, oldest
-    /// first, with long texts cut. Empty for a job outside any chat.
-    pub fn earlier_in_chat(&self, id: i64) -> Result<Vec<(String, String)>, String> {
+    /// The latest questions before this job in its chat with their answers,
+    /// oldest first, with long texts cut. Work that failed or is not finished
+    /// says so, with its `notes` so far. Empty for a job outside any chat.
+    pub fn earlier_in_chat(
+        &self,
+        id: i64,
+        notes: &dyn Fn(i64) -> String,
+    ) -> Result<Vec<(String, String)>, String> {
         let mut statement = self
             .conn
             .prepare(
-                "SELECT substr(request, 1, ?3), substr(answer, 1, ?3) FROM jobs
+                "SELECT substr(request, 1, ?3), substr(coalesce(answer, ''), 1, ?3),
+                        id, status, coalesce(note, ''), quoted
+                 FROM jobs
                  WHERE chat = (SELECT chat FROM jobs WHERE id = ?1) AND id < ?1
-                   AND status = 'done' AND answer <> ''
+                   AND (status <> 'done' OR answer <> '')
                  ORDER BY id DESC LIMIT ?2",
             )
             .map_err(db)?;
         let mut earlier = statement
             .query_map(params![id, REMEMBERED_JOBS, REMEMBERED_CHARS], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+                let request: String = row.get(0)?;
+                let id: i64 = row.get(2)?;
+                let quoted: Option<String> = row.get(5)?;
+                let answer = match row.get_ref(3)?.as_str()? {
+                    DONE => row.get(1)?,
+                    FAILED => format!("[Job {id} failed: {}]", row.get_ref(4)?.as_str()?),
+                    _ => unfinished(id, &notes(id)),
+                };
+                Ok((with_quote(&request, quoted.as_deref()), answer))
             })
             .map_err(db)?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -469,25 +534,95 @@ impl Queue {
     /// when that message is already queued: Telegram repeats a message that
     /// was not confirmed before a restart. It keeps them for a day, and a new
     /// bot counts from 1 again, so only recent jobs are compared.
+    ///
+    /// It joins the conversation of the job it replies to, or else the latest
+    /// one, unless that is over.
     pub fn enqueue_message(
         &self,
         request: &str,
         message_id: i64,
         kind: Kind,
+        replied: Option<&Replied>,
     ) -> Result<Option<i64>, String> {
-        self.conn
+        let adding = self.writing()?;
+        let chat = match replied.and_then(|replied| replied.job) {
+            Some(job) => self.chat_of(job)?,
+            None => None,
+        };
+        let chat = match chat {
+            Some(chat) => Some(chat),
+            None => self.open_conversation()?,
+        };
+        let id: Option<i64> = adding
             .query_row(
-                "INSERT INTO jobs (request, message_id, kind)
-                 SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
+                "INSERT INTO jobs (request, message_id, kind, quoted)
+                 SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (
                      SELECT 1 FROM jobs
                      WHERE message_id = ?2 AND request = ?1
                        AND created_at > unixepoch() - 2 * 86400)
                  RETURNING id",
-                params![request, message_id, kind.as_str()],
+                params![
+                    request,
+                    message_id,
+                    kind.as_str(),
+                    replied.map(|replied| &replied.text)
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        if let Some(id) = id {
+            adding
+                .execute(
+                    "UPDATE jobs SET chat = ?2 WHERE id = ?1",
+                    params![id, chat.unwrap_or(id)],
+                )
+                .map_err(db)?;
+        }
+        adding.commit().map_err(db)?;
+        Ok(id)
+    }
+
+    fn chat_of(&self, job_id: i64) -> Result<Option<i64>, String> {
+        self.conn
+            .query_row(
+                "SELECT chat FROM jobs WHERE id = ?1",
+                params![job_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(db)
+    }
+
+    /// The conversation that a Telegram message goes on with. One with
+    /// unfinished work is never over, however long that takes.
+    fn open_conversation(&self) -> Result<Option<i64>, String> {
+        self.conn
+            .query_row(
+                "SELECT chat FROM (
+                     SELECT chat FROM jobs
+                     WHERE message_id IS NOT NULL
+                       AND id > (SELECT starts_after FROM conversation)
+                     ORDER BY id DESC LIMIT 1) AS latest
+                 WHERE (SELECT max(coalesce(finished_at, unixepoch())) FROM jobs
+                        WHERE jobs.chat = latest.chat) > unixepoch() - ?1",
+                params![CONVERSATION_SECONDS],
                 |row| row.get(0),
             )
             .optional()
             .map_err(db)
+    }
+
+    /// Makes the next Telegram message start a new conversation.
+    pub fn end_conversation(&self) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE conversation SET starts_after = (SELECT coalesce(max(id), 0) FROM jobs)",
+                [],
+            )
+            .map_err(db)?;
+        Ok(())
     }
 
     /// Finished jobs whose result was not sent yet, oldest first, each with
@@ -507,7 +642,7 @@ impl Queue {
             ))
             .map_err(db)?;
         let jobs = statement
-            .query_map([], |row| Ok((Job::from_row(row)?, row.get(13)?)))
+            .query_map([], |row| Ok((Job::from_row(row)?, row.get(14)?)))
             .map_err(db)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db)?;
@@ -759,7 +894,7 @@ pub fn is_busy(error: &str) -> bool {
 pub mod tests {
     use rusqlite::Connection;
 
-    use super::{DONE, FAILED, Kind, MAX_ATTEMPTS, QUEUED, Queue, RUNNING, SCHEMA};
+    use super::{DONE, FAILED, Kind, MAX_ATTEMPTS, QUEUED, Queue, RUNNING, Replied, SCHEMA};
     use crate::agent::agent_loop::Outcome;
 
     pub fn memory_queue() -> Queue {
@@ -891,7 +1026,7 @@ pub mod tests {
     fn a_failed_job_can_be_retried_and_is_delivered_again() {
         let queue = memory_queue();
         let id = queue
-            .enqueue_message("a", 5, Kind::Investigate)
+            .enqueue_message("a", 5, Kind::Investigate, None)
             .expect("queue")
             .expect("id");
         assert!(!queue.retry(id).expect("retry"));
@@ -954,19 +1089,19 @@ pub mod tests {
         let queue = memory_queue();
         assert!(
             queue
-                .enqueue_message("disk?", 5, Kind::Ask)
+                .enqueue_message("disk?", 5, Kind::Ask, None)
                 .expect("queue")
                 .is_some()
         );
         assert!(
             queue
-                .enqueue_message("disk?", 5, Kind::Ask)
+                .enqueue_message("disk?", 5, Kind::Ask, None)
                 .expect("queue")
                 .is_none()
         );
         assert!(
             queue
-                .enqueue_message("disk?", 6, Kind::Ask)
+                .enqueue_message("disk?", 6, Kind::Ask, None)
                 .expect("queue")
                 .is_some()
         );
@@ -977,11 +1112,11 @@ pub mod tests {
         let queue = memory_queue();
         let from_cli = queue.enqueue("cli", Kind::Ask).expect("enqueue");
         let done = queue
-            .enqueue_message("a", 5, Kind::Ask)
+            .enqueue_message("a", 5, Kind::Ask, None)
             .expect("queue")
             .expect("id");
         let failed = queue
-            .enqueue_message("b", 6, Kind::Ask)
+            .enqueue_message("b", 6, Kind::Ask, None)
             .expect("queue")
             .expect("id");
         assert!(queue.undelivered().expect("list").is_empty());
@@ -1024,7 +1159,9 @@ pub mod tests {
         let requests: Vec<_> = jobs.iter().map(|job| job.request.as_str()).collect();
         assert_eq!(requests, ["disk?", "in GB?"]);
         assert_eq!(
-            queue.earlier_in_chat(jobs[1].id).expect("earlier"),
+            queue
+                .earlier_in_chat(jobs[1].id, &no_notes)
+                .expect("earlier"),
             [("disk?".to_owned(), "40% full".to_owned())]
         );
 
@@ -1043,7 +1180,107 @@ pub mod tests {
         );
 
         let from_cli = queue.enqueue("alone", Kind::Ask).expect("enqueue");
-        assert!(queue.earlier_in_chat(from_cli).expect("earlier").is_empty());
+        let earlier = queue.earlier_in_chat(from_cli, &no_notes);
+        assert!(earlier.expect("earlier").is_empty());
+    }
+
+    fn no_notes(_: i64) -> String {
+        String::new()
+    }
+
+    /// Queues a Telegram message, and returns its job and conversation.
+    fn message(queue: &Queue, number: i64, replied: Option<&Replied>) -> (i64, i64) {
+        let id = queue
+            .enqueue_message(&format!("question {number}"), number, Kind::Ask, replied)
+            .expect("queue")
+            .expect("id");
+        (id, queue.chat_of(id).expect("chat").expect("a chat"))
+    }
+
+    #[test]
+    fn telegram_messages_are_one_conversation_until_it_ends() {
+        let queue = memory_queue();
+        let (first, chat) = message(&queue, 1, None);
+        assert_eq!(chat, first);
+        // Unfinished work keeps it open, however old it is.
+        let age = "UPDATE jobs SET created_at = created_at - 90000,
+                                   finished_at = finished_at - 90000";
+        queue.conn.execute(age, []).expect("age");
+        assert_eq!(message(&queue, 2, None).1, chat);
+
+        for id in [first, first + 1] {
+            queue.finish(id, &outcome("answer")).expect("finish");
+        }
+        assert_eq!(message(&queue, 3, None).1, chat);
+        queue.finish(first + 2, &outcome("x")).expect("finish");
+        // A question from elsewhere is not part of it.
+        queue
+            .enqueue_in_chat("in the UI", None, Kind::Ask)
+            .expect("queue");
+        assert_eq!(message(&queue, 4, None).1, chat);
+
+        queue.end_conversation().expect("end");
+        let (_, second) = message(&queue, 5, None);
+        assert_ne!(second, chat);
+        assert_eq!(message(&queue, 6, None).1, second);
+
+        // A reply goes back to an old conversation, and stays there.
+        let replied = Replied {
+            job: Some(first),
+            text: "answer".to_owned(),
+        };
+        assert_eq!(message(&queue, 7, Some(&replied)).1, chat);
+        assert_eq!(message(&queue, 8, None).1, chat);
+
+        let done = "UPDATE jobs SET status = 'done', finished_at = unixepoch()";
+        queue.conn.execute(done, []).expect("finish all");
+        queue.conn.execute(age, []).expect("age");
+        let (id, third) = message(&queue, 9, None);
+        assert_eq!(third, id, "went on after a day of silence");
+    }
+
+    #[test]
+    fn a_conversation_shows_quotes_and_work_without_an_answer() {
+        let queue = memory_queue();
+        let alert = Replied {
+            job: None,
+            text: "The site is down.\nError 502".to_owned(),
+        };
+        let (why, _) = message(&queue, 1, Some(&alert));
+        let (failed, _) = message(&queue, 2, None);
+        let (running, _) = message(&queue, 3, None);
+        let (waiting, _) = message(&queue, 4, None);
+        let (last, _) = message(&queue, 5, None);
+        queue.finish(why, &outcome("The disk is full")).expect("ok");
+        queue.fail(failed, "model is down").expect("fail");
+
+        let job = queue.get(why).expect("get").expect("the job");
+        let asked = "I reply to this message:\n> The site is down.\n> Error 502\n\nquestion 1";
+        assert_eq!(job.question(), asked);
+
+        let notes = |id| {
+            if id == running {
+                format!("{}- the latest", "x".repeat(5000))
+            } else {
+                String::new()
+            }
+        };
+        let earlier = queue.earlier_in_chat(last, &notes).expect("earlier");
+        assert_eq!(
+            earlier[0],
+            (asked.to_owned(), "The disk is full".to_owned())
+        );
+        assert_eq!(
+            earlier[1].1,
+            format!("[Job {failed} failed: model is down]")
+        );
+        assert!(earlier[2].1.ends_with("- the latest]"), "{}", earlier[2].1);
+        assert!(earlier[2].1.len() < 4100);
+        assert_eq!(
+            earlier[3].1,
+            format!("[Job {waiting} is not finished yet.]")
+        );
+        assert_eq!(earlier.len(), 4);
     }
 
     #[test]
@@ -1070,7 +1307,7 @@ pub mod tests {
         assert_eq!(spent, ("ask".to_owned(), 2, 0.25));
         assert!(
             queue
-                .enqueue_message("new", 5, Kind::Ask)
+                .enqueue_message("new", 5, Kind::Ask, None)
                 .expect("queue")
                 .is_some()
         );
