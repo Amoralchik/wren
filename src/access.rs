@@ -152,10 +152,11 @@ pub fn check_path(
     let closed = |error: std::io::Error| match error.kind() {
         ErrorKind::PermissionDenied => match commands_to_open(asked) {
             Some(commands) => format!(
-                "the server itself does not let Wren's user open '{path}', so the owner has to \
-                 open it there first, by pasting the commands below on the server. They let Wren \
-                 read everything in there, so it must hold no keys. Then ask again. Once section \
-                 12 of docs/DEPLOY.md is set up, a press on a button does this:\n{commands}"
+                "the server itself does not let Wren's user open '{path}'. {}. Or the owner \
+                 opens only this one, by pasting the commands below on the server, and asks \
+                 again. They let Wren read everything in there, so it must hold no \
+                 keys:\n{commands}",
+                opening::why_not(data_dir)
             ),
             None => format!(
                 "the server itself does not let Wren's user open '{path}'. Suggest only the \
@@ -309,20 +310,20 @@ fn no_program(data_dir: &Path, tools: &Tools, name: &str, command: &str) -> Stri
     let folders = opening::named(data_dir);
     let Some(folder) = folder_of(name, &folders) else {
         return format!(
-            "{because}. A file may tell the same, such as pyproject.toml or package.json in its \
-             folder for a version. Otherwise the owner can run it themselves: {command}"
+            "{because}. {}. Until then, the owner can run it themselves: {command}",
+            opening::why_not(data_dir)
         );
     };
     let shown = shown_path(folder);
     if tools.may_read(folder) {
         format!(
-            "{because}. Its folder {shown} may be read already: look there now, for a version in \
-             pyproject.toml or package.json"
+            "{because}. Its folder {shown} may be read already: look there now. {}",
+            opening::VERSIONS
         )
     } else {
         format!(
-            "{because}. Its folder can be read instead, where pyproject.toml or package.json \
-             tells the version. To allow that, the owner sends this line in the chat:\n\
+            "{because}. Its folder can be read instead, and the files there tell its version. To \
+             allow that, the owner sends this line in the chat:\n\
              /allow read {shown}"
         )
     }

@@ -80,7 +80,7 @@ pub fn run_command(command: &[&str]) -> Result<String, String> {
 pub fn request(data_dir: &Path) -> String {
     let waits = Server.read(&["systemctl", "is-active", WAITS_FOR_REQUEST]);
     if waits.is_err() {
-        return "Updating from the chat is not set up on the server. Section 10 of docs/DEPLOY.md \
+        return "Updating from the chat is not set up on the server. Section 11 of docs/DEPLOY.md \
                 shows how, and it has to be done only once."
             .to_owned();
     }
