@@ -18,14 +18,14 @@ use crate::agent::tools::Tools;
 use crate::jobs::queue::{Queue, db};
 use crate::jobs::worker::replace;
 use crate::memory::{self, File};
-use crate::{access, changes, notices, skills, triggers};
+use crate::{access, changes, notices, opening, skills, triggers};
 
 const REMEMBERED_ANSWERS: u32 = 20;
 const LISTED_ANSWERS: u32 = 20;
 const SKILL_PREFIX: &str = "skills/";
 const SERVER_PREFIX: &str = "file:";
 const TRIGGER_PREFIX: &str = "trigger: ";
-pub const COMMAND_PREFIX: &str = "command: ";
+const COMMAND_PREFIX: &str = "command: ";
 pub const PATH_PREFIX: &str = "read: ";
 /// More than this would pile up when the owner does not answer.
 const MAX_WAITING_CHANGES: usize = 3;
@@ -93,7 +93,8 @@ pub struct Suggestion {
     /// task. Empty for a permission, where the target says it all.
     pub change: String,
     /// The skill it would replace, as it was when this was suggested, or the
-    /// lines of the file. For a trigger what its command returned then.
+    /// lines of the file. For a trigger what its command returned then. For a
+    /// path whether the server has to open it: see `opening`.
     pub base: Option<String>,
     /// The reason, on one line. Memory and skills have none.
     why: Option<String>,
@@ -145,7 +146,12 @@ impl Suggestion {
             return changes::details(self.base.as_deref(), &self.change, why);
         }
         if let Target::Command(_) | Target::Path(_) = self.target {
-            return access::details(&self.target, self.why.as_deref().unwrap_or_default());
+            let closed = self.base.as_deref() == Some(opening::CLOSED);
+            return access::details(
+                &self.target,
+                self.why.as_deref().unwrap_or_default(),
+                closed,
+            );
         }
         if let Target::Trigger(command) = &self.target {
             let output = self.base.as_deref().unwrap_or_default().trim_end();
@@ -284,11 +290,15 @@ pub fn suggest_access(
     why: &str,
 ) -> Result<(), String> {
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
-    let target = match target {
+    let (target, closed) = match target {
         Target::Command(command) => {
-            Target::Command(access::check_command(tools, command.trim(), &why)?)
+            let command = access::check_command(tools, command.trim(), &why)?;
+            (Target::Command(command), false)
         }
-        Target::Path(path) => Target::Path(access::check_path(data_dir, tools, path.trim(), &why)?),
+        Target::Path(path) => {
+            let (path, closed) = access::check_path(data_dir, tools, path.trim(), &why)?;
+            (Target::Path(path), closed)
+        }
         _ => return Err("it is not a command or a path".to_owned()),
     };
     let waiting = waiting(queue)?;
@@ -300,7 +310,8 @@ pub fn suggest_access(
             "{MAX_WAITING_ACCESS} requests wait for the owner already. Name this one in your answer"
         ));
     }
-    insert(queue, &target, "", None, Some(&why))
+    let base = closed.then_some(opening::CLOSED);
+    insert(queue, &target, "", base, Some(&why))
 }
 
 fn insert(
@@ -453,6 +464,10 @@ pub fn judge(queue: &Queue, data_dir: &Path, id: i64, approve: bool) -> Result<S
             }
             Target::Server(_) => changes::apply(queue, data_dir, &suggestion),
             // Being approved is all it takes: see `access`.
+            Target::Path(_) if suggestion.base.as_deref() == Some(opening::CLOSED) => Ok(format!(
+                "Allowed. The server opens it now, and I tell you when that is done. \
+                     /allowed shows all of it, and /disallow {id} takes this back."
+            )),
             Target::Command(_) | Target::Path(_) => Ok(format!(
                 "Allowed. Ask me again, and I will use it. /allowed shows all of it, and \
                  /disallow {id} takes this back."
@@ -480,6 +495,13 @@ pub fn judge(queue: &Queue, data_dir: &Path, id: i64, approve: bool) -> Result<S
             params![id, status],
         )
         .map_err(db)?;
+    // Only now, since root looks up what is approved. A failure is made up for
+    // at the next start.
+    if status == "approved"
+        && let Err(error) = opening::request(queue, data_dir)
+    {
+        return Ok(format!("{said} But I {error}."));
+    }
     // The text of a dropped change stays for the owner to compare.
     if status != "dropped" {
         changes::settled(data_dir, id);

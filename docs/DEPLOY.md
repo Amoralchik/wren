@@ -31,14 +31,14 @@ sudo install -m 644 docs/wren.service /etc/systemd/system/wren.service
 
 You can also allow more from the chat. Ask her for something she may not do, such as "check the version of hermes", and she suggests the exact command or the folder, with buttons. What you approve is kept in her database, and your two lists stay as they are. `/allowed` shows it, and `/disallow 12` takes number 12 back. She cannot judge whether a command is harmless, so approve only what you know changes nothing.
 
-This does not open what the server keeps closed to her user. When a folder is out of her reach, such as one in the home folder of another user, she gives you the commands that open it. They let her read that folder, with everything in it, also after an update:
+This does not open what the server keeps closed to her user. When a folder is out of her reach, such as one in the home folder of another user, she gives you the commands that open it. With [section 12](#12-open-folders-from-the-chat), your approval does that instead. The commands let her read that folder, with everything in it, also after an update:
 
 ```bash
 sudo setfacl -m u:wren:x /home/ubuntu /home/ubuntu/.hermes
 sudo setfacl -R -m u:wren:rX,d:u:wren:rX /home/ubuntu/.hermes/hermes-agent
 ```
 
-Check first that no keys are in there. A program that is installed for another user only may still not start for her, but she can often read its version from a file.
+Check first that no keys are in there. If a folder on the way holds a file with keys, make sure that it is private: `sudo chmod 600 /home/ubuntu/.hermes/.env`. A program that is installed for another user only may still not start for her, but she can often read its version from a file.
 
 **Coming from a version without `safe-folders.txt`?** Add it, or she can read no files. In `safe-commands.txt`, a line no longer allows options after it: write out those you need, or end the line with ` *`. The example file explains when that is safe.
 
@@ -233,3 +233,29 @@ cargo build --release
 sudo install target/release/wren /usr/local/bin/wren
 sudo systemctl restart wren
 ```
+
+## 12. Open folders from the chat
+
+This is optional. Without it, she gives you commands to paste when the server keeps a folder closed to her. With it, your press on Approve opens the folder, and `/disallow` closes it again.
+
+First name the folders in which she may ask. Then turn it on, in the checkout:
+
+```bash
+sudo install -d /etc/wren
+sudo install -m 644 docs/open-folders.example.txt /etc/wren/open-folders.txt
+sudo nano /etc/wren/open-folders.txt
+sudo install -m 644 docs/wren-open.path docs/wren-open.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now wren-open.path
+```
+
+**Name as little as will do.** You approve each folder, but a separate service that runs as root carries that out, and it has to believe her that you did. So whoever takes over Wren could read what is in the folders you name, without you. Outside of them, nothing changes.
+
+What the service does, whatever she asks for:
+
+- It lets her user read, and never write. It runs nothing of hers as root.
+- It opens nothing outside your list, no whole home folder, and nothing that a link leads to.
+- Files and folders that look like secrets by name, such as `.env`, `.ssh` and `*.key`, are closed to her user, even if everyone may read them. It cannot know about keys in files with other names, or about files that come later. She refuses to read those by name herself.
+- On the closed folders above, her user may pass through, but not list them. Secrets right in them are closed to her too. Other files there that everyone may read are then open to her user on the server, though Wren herself still reads only what you allowed.
+
+It uses access lists (`setfacl`, from the package `acl`) and needs her data in `/var/lib/wren`. When an update of a program brings files that she cannot read, she asks again. `journalctl -u wren-open` shows what it did. To turn it off, run `sudo systemctl disable --now wren-open.path`. What is open then stays open, so use `/disallow` first.

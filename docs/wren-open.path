@@ -1,0 +1,11 @@
+# /etc/systemd/system/wren-open.path - see docs/DEPLOY.md
+# Lets the owner open a folder for Wren by approving it in the chat. She can
+# only ask: this starts wren-open.service, which checks everything itself.
+[Unit]
+Description=Wait for folders that the owner approved for Wren
+
+[Path]
+PathExists=/var/lib/wren/open-requested
+
+[Install]
+WantedBy=multi-user.target

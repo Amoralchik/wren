@@ -18,6 +18,7 @@ use crate::jobs::queue::{Job, Kind, Queue, is_busy};
 use crate::jobs::worker;
 use crate::memory;
 use crate::notices;
+use crate::opening;
 use crate::review;
 use crate::skills;
 use crate::spending::{self, Limits};
@@ -52,6 +53,9 @@ pub fn run(data_dir: &Path) -> Result<Infallible, String> {
     let recovered = queue.recover_interrupted()?;
     eprintln!("wren daemon started ({recovered} interrupted job(s) recovered)");
     suggestions::finish_cut_off(&queue, data_dir);
+    if let Err(error) = opening::request(&queue, data_dir) {
+        eprintln!("wren: {error}");
+    }
     let telegram = telegram.map(Arc::new);
     match &telegram {
         Some(telegram) => start_channel(telegram, data_dir)?,

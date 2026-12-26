@@ -13,6 +13,7 @@ mod jobs;
 mod markup;
 mod memory;
 mod notices;
+mod opening;
 mod review;
 mod settings;
 mod skills;

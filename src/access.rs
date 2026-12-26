@@ -14,7 +14,9 @@ use crate::agent::tools::{SAFE_COMMANDS, SAFE_FOLDERS, Tools, is_secret_file, pl
 use crate::changes::{is_hidden, shown_path};
 use crate::jobs::queue::{Queue, db};
 use crate::memory::looks_secret;
-use crate::suggestions::{self, COMMAND_PREFIX, PATH_PREFIX, Target};
+use crate::notices;
+use crate::opening;
+use crate::suggestions::{self, Target};
 
 /// Short enough for the owner to see all of it in one message.
 const MAX_CHARS: usize = 500;
@@ -53,8 +55,14 @@ pub fn check_command(tools: &Tools, command: &str, why: &str) -> Result<String, 
     Ok(command)
 }
 
-/// Checks a folder or file she wants to read. Returns its real path.
-pub fn check_path(data_dir: &Path, tools: &Tools, path: &str, why: &str) -> Result<String, String> {
+/// Checks a folder or file she wants to read. Returns its real path, and
+/// whether the server has to open it for her first.
+pub fn check_path(
+    data_dir: &Path,
+    tools: &Tools,
+    path: &str,
+    why: &str,
+) -> Result<(String, bool), String> {
     check_texts(path, why)?;
     let asked = Path::new(path);
     if !asked.is_absolute() {
@@ -64,13 +72,36 @@ pub fn check_path(data_dir: &Path, tools: &Tools, path: &str, why: &str) -> Resu
     if is_secret_file(asked) {
         return Err(format!("'{path}' looks like a secret or key file"));
     }
+    let is_closed = |error: &std::io::Error| error.kind() == ErrorKind::PermissionDenied;
+    let look = |path: &Path| {
+        if path.is_dir() {
+            std::fs::read_dir(path).map(drop)
+        } else if path.is_file() {
+            std::fs::File::open(path).map(drop)
+        } else {
+            Err(std::io::Error::other(
+                "it is not a folder or a regular file",
+            ))
+        }
+    };
+    let found = asked
+        .canonicalize()
+        .and_then(|real| look(&real).map(|()| real));
+    if found.as_ref().is_err_and(is_closed) {
+        // Without double slashes and the like, as root compares it.
+        let plain: PathBuf = asked.components().collect();
+        if opening::offers(data_dir, &plain) {
+            return Ok((shown_path(&plain), true));
+        }
+    }
     let closed = |error: std::io::Error| match error.kind() {
         ErrorKind::PermissionDenied => match commands_to_open(asked) {
             Some(commands) => format!(
                 "the server itself does not let Wren's user open '{path}', so the owner has to \
                  open it there first. Give them these commands exactly as they are, to paste on \
                  the server. Say that they let you read everything in there, so it must hold no \
-                 keys, and that they should ask you again afterwards:\n{commands}"
+                 keys, and that they should ask you again afterwards. To do this with one press \
+                 next time, they can set up section 12 of docs/DEPLOY.md once:\n{commands}"
             ),
             None => format!(
                 "the server itself does not let Wren's user open '{path}'. Suggest only the \
@@ -79,14 +110,7 @@ pub fn check_path(data_dir: &Path, tools: &Tools, path: &str, why: &str) -> Resu
         },
         _ => format!("could not open '{path}': {error}"),
     };
-    let real = asked.canonicalize().map_err(closed)?;
-    if real.is_dir() {
-        std::fs::read_dir(&real).map(drop).map_err(closed)?;
-    } else if real.is_file() {
-        std::fs::File::open(&real).map(drop).map_err(closed)?;
-    } else {
-        return Err(format!("'{path}' is not a folder or a regular file"));
-    }
+    let real = found.map_err(closed)?;
     if tools.may_read(&real) {
         return Err(format!("'{path}' is allowed already. Read it"));
     }
@@ -103,10 +127,10 @@ pub fn check_path(data_dir: &Path, tools: &Tools, path: &str, why: &str) -> Resu
         return Err(format!("'{path}' holds Wren's own data"));
     }
     let shown = shown_path(&real);
-    if real.to_str().is_none() || shown.chars().any(is_hidden) {
+    if real.to_str().is_none() || shown.chars().any(|c| is_hidden(c) || c.is_control()) {
         return Err(format!("'{path}' has a name that is not plain text"));
     }
-    Ok(shown)
+    Ok((shown, false))
 }
 
 /// What the owner can paste on the server to let her read a folder or file.
@@ -121,7 +145,7 @@ fn commands_to_open(path: &Path) -> Option<String> {
         .components()
         .any(|part| part == std::path::Component::ParentDir);
     let parent = path.parent()?;
-    if up || parent.parent().is_none() || parent == Path::new("/home") {
+    if up || opening::is_too_wide(path) {
         return None;
     }
     let user = std::env::var("USER")
@@ -197,7 +221,7 @@ fn is_program(path: &Path) -> bool {
 
 /// What the owner gets to judge. The second part is ours and not the model's,
 /// so it is true whatever the reason says.
-pub fn details(target: &Target, why: &str) -> String {
+pub fn details(target: &Target, why: &str, closed: bool) -> String {
     match target {
         Target::Command(command) => format!(
             "{why}\n\nExactly this, and nothing after it:\n{command}\n\n\
@@ -208,7 +232,14 @@ pub fn details(target: &Target, why: &str) -> String {
         Target::Path(path) => format!(
             "{why}\n\nThis, and everything below it:\n{path}\n\n\
              I could then read the text files there in any job, except those that look like \
-             secrets by name. What I read goes to your model provider."
+             secrets by name. What I read goes to your model provider.{}",
+            if closed {
+                "\n\nThe server keeps this closed to me. If you approve, it is opened there for \
+                 my user, to read only. Files that look like secrets by name are not, but I \
+                 cannot know about keys in other files."
+            } else {
+                ""
+            }
         ),
         _ => why.to_owned(),
     }
@@ -243,18 +274,38 @@ pub fn overview(queue: &Queue) -> Result<String, String> {
     })
 }
 
-/// Takes a permission back. Returns whether there was one.
-pub fn remove(queue: &Queue, id: i64) -> Result<bool, String> {
-    let removed = queue
-        .conn
+/// Takes a permission back, and closes on the server what was opened there
+/// for it. Returns whether there was one.
+pub fn remove(queue: &Queue, data_dir: &Path, id: i64) -> Result<bool, String> {
+    let removing = queue.writing()?;
+    let allowed = allowed(queue)?;
+    let Some((_, target)) = allowed.iter().find(|(known, _)| *known == id) else {
+        return Ok(false);
+    };
+    // The same path can be there twice, when it had to be opened again.
+    removing
         .execute(
             "UPDATE suggestions SET status = 'removed', judged_at = unixepoch()
-             WHERE id = ?1 AND status = 'approved'
-               AND (substr(file, 1, length(?2)) = ?2 OR substr(file, 1, length(?3)) = ?3)",
-            params![id, COMMAND_PREFIX, PATH_PREFIX],
+             WHERE file = ?1 AND status = 'approved'",
+            params![target.label()],
         )
         .map_err(db)?;
-    Ok(removed == 1)
+    if let Target::Path(path) = target {
+        for (other, target) in &allowed {
+            if let Target::Path(around) = target
+                && around != path
+                && opening::overlap(path, around)
+            {
+                opening::reopen_around(queue, *other, around)?;
+            }
+        }
+    }
+    removing.commit().map_err(db)?;
+    // She does not read it from here on, whatever the server does.
+    if let Err(error) = opening::request(queue, data_dir) {
+        notices::tell(queue, &format!("I {error}. I try again when I restart."))?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -283,6 +334,7 @@ mod tests {
         let dir = temp_dir("command");
         let data = dir.join("data");
         let queue = Queue::open(&crate::database_path(&data)).expect("open");
+        let remove = |queue: &Queue, id| remove(queue, &data, id);
         let target = Target::Command("cargo --version".to_owned());
         let runs = |command: &str| load_tools(&data).check(command).is_ok();
 
@@ -342,7 +394,7 @@ mod tests {
         judge(&queue, &data, id, true).expect("approves");
         assert_eq!(read(open.join("version.txt")).as_deref(), Ok("1.2"));
         assert!(read(dir.join("other.txt")).is_err());
-        remove(&queue, id).expect("removes");
+        remove(&queue, &data, id).expect("removes");
         assert!(read(open.join("version.txt")).is_err());
         drop(queue);
         std::fs::remove_dir_all(&dir).expect("clean up");

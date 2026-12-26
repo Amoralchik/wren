@@ -9,8 +9,8 @@ use std::time::Duration;
 use crate::jobs::queue::{DONE, FAILED, Job, Kind, Queue};
 use crate::jobs::worker;
 use crate::{
-    access, backup, daemon, memory, notices, review, skills, spending, suggestions, triggers, ui,
-    update, watches,
+    access, backup, daemon, memory, notices, opening, review, skills, spending, suggestions,
+    triggers, ui, update, watches,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -115,6 +115,11 @@ enum Command {
     Update(bool),
     /// Not in the help: an update reports with it.
     Tell(String),
+    /// Not in the help either: the service that opens folders runs the first
+    /// as root, which runs the others as her user.
+    OpenApproved,
+    ToOpen,
+    Opened(String, i64, String),
     /// Whether it ends together with the window that started it.
     Daemon(bool),
     Version,
@@ -182,6 +187,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Command {
             Command::Update(args.next().as_deref() == Some(update::FROM_CHAT))
         }
         Some("tell") => Command::Tell(args.collect::<Vec<_>>().join(" ")),
+        Some("open-approved") => Command::OpenApproved,
+        Some("to-open") => Command::ToOpen,
+        Some("opened") => match (args.next(), args.next().map(|id| id.parse()), args.next()) {
+            (Some(what), Some(Ok(id)), Some(error)) => Command::Opened(what, id, error),
+            _ => Command::Invalid("only the service wren-open uses this".to_owned()),
+        },
         Some("daemon") => {
             Command::Daemon(args.next().as_deref() == Some(daemon::UNTIL_STDIN_CLOSES))
         }
@@ -242,6 +253,16 @@ pub fn run(args: impl Iterator<Item = String>) -> ExitCode {
         }),
         Command::Tell(text) => open_queue()
             .and_then(|queue| notices::tell(&queue, &text))
+            .map(|()| ExitCode::SUCCESS),
+        Command::OpenApproved => opening::run_as_root().map(|()| ExitCode::SUCCESS),
+        Command::ToOpen => open_queue()
+            .and_then(|queue| opening::pending(&queue))
+            .map(|list| {
+                print!("{list}");
+                ExitCode::SUCCESS
+            }),
+        Command::Opened(what, id, error) => open_queue()
+            .and_then(|queue| opening::settle(&queue, &what, id, &error))
             .map(|()| ExitCode::SUCCESS),
         Command::Daemon(with_window) => {
             if with_window {
@@ -389,7 +410,7 @@ fn allowed_list() -> Result<ExitCode, String> {
 }
 
 fn allowed_remove(id: i64) -> Result<ExitCode, String> {
-    if !access::remove(&open_queue()?, id)? {
+    if !access::remove(&open_queue()?, &crate::data_dir(), id)? {
         return Err(format!("there is no permission {id}"));
     }
     println!("{id} is no longer allowed");

@@ -13,10 +13,10 @@ use std::thread;
 use std::time::Duration;
 
 /// Where the deploy guide puts everything.
-const PROGRAM: &str = "/usr/local/bin/wren";
+pub const PROGRAM: &str = "/usr/local/bin/wren";
 const PREVIOUS: &str = "/usr/local/bin/wren.previous";
-const DATA_FOLDER: &str = "/var/lib/wren";
-const DATA_DIR: &str = "WREN_DATA_DIR=/var/lib/wren";
+pub const DATA_FOLDER: &str = "/var/lib/wren";
+pub const DATA_DIR: &str = "WREN_DATA_DIR=/var/lib/wren";
 /// `docs/wren-update.path` waits for this file in her data folder.
 const REQUEST: &str = "update-requested";
 const WAITS_FOR_REQUEST: &str = "wren-update.path";
@@ -53,21 +53,26 @@ impl Host for Server {
     }
 
     fn read(&self, command: &[&str]) -> Result<String, String> {
-        let output = Command::new(command[0])
-            .args(&command[1..])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("could not start '{}': {error}", command[0]))?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        } else {
-            let error = String::from_utf8_lossy(&output.stderr);
-            Err(format!("'{}' failed: {}", command.join(" "), error.trim()))
-        }
+        run_command(command)
     }
 
     fn wait(&self) {
         thread::sleep(SETTLE);
+    }
+}
+
+/// Runs a command for its output.
+pub fn run_command(command: &[&str]) -> Result<String, String> {
+    let output = Command::new(command[0])
+        .args(&command[1..])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("could not start '{}': {error}", command[0]))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        let error = String::from_utf8_lossy(&output.stderr);
+        Err(format!("'{}' failed: {}", command.join(" "), error.trim()))
     }
 }
 
@@ -96,7 +101,7 @@ pub fn request(data_dir: &Path) -> String {
 
 /// Whether systemd would see a request in this data folder. In any other one
 /// the file would only lie there.
-fn is_watched(data_dir: &Path) -> bool {
+pub fn is_watched(data_dir: &Path) -> bool {
     let watched = Path::new(DATA_FOLDER);
     let same = |a: &Path, b: &Path| Some(a.canonicalize().ok()? == b.canonicalize().ok()?);
     data_dir == watched || same(data_dir, watched) == Some(true)
