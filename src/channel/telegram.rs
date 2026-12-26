@@ -390,7 +390,9 @@ impl Telegram {
             },
             Action::Allowed => access::overview(queue)?,
             Action::Disallow(id) => match id.parse() {
-                Ok(id) if access::remove(queue, id)? => format!("{id} is no longer allowed."),
+                Ok(id) if access::remove(queue, &self.data_dir, id)? => {
+                    format!("{id} is no longer allowed.")
+                }
                 _ => "I have no such permission. /allowed shows their numbers.".to_owned(),
             },
             Action::Memory => memory::overview(&self.data_dir),

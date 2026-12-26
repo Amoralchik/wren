@@ -1,0 +1,8 @@
+# Folders in which Wren may ask to read something that the server keeps closed
+# to her. Copy this to /etc/wren/open-folders.txt. Only root can edit it there.
+#
+# One absolute path per line. Nothing is open because of this list: you still
+# approve each folder in the chat. But whoever takes over Wren could open
+# anything in here without you, so name as little as will do.
+
+# /home/ubuntu/myapp

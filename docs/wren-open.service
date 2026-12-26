@@ -1,0 +1,16 @@
+# /etc/systemd/system/wren-open.service - see docs/DEPLOY.md
+# Started by wren-open.path. Lets Wren's user read the folders that the owner
+# approved, and only inside those of /etc/wren/open-folders.txt.
+[Unit]
+Description=Open approved folders for Wren
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wren open-approved
+# Only what it takes to look at files, to change who may read them, and to
+# become Wren's user.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETUID CAP_SETGID
+NoNewPrivileges=true
+PrivateNetwork=true
+PrivateTmp=true
+ProtectSystem=full

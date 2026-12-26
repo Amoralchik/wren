@@ -397,7 +397,7 @@ fn doing() -> serde_json::Value {
 }
 
 /// The lines of a list, without blank ones and `#` comments.
-fn entries(text: &str) -> impl Iterator<Item = &str> {
+pub fn entries(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
@@ -621,6 +621,14 @@ pub fn is_secret_file(path: &Path) -> bool {
             || name == ".netrc"
             || name == ".pgpass"
             || name == ".git-credentials"
+            || name == ".kube"
+            || name == ".docker"
+            || name == ".npmrc"
+            || name == ".pypirc"
+            || name == ".password-store"
+            || name == "credentials"
+            || name == "credentials.json"
+            || name == "auth.json"
             // /proc/<pid>/environ holds the keys a process was started with.
             || name == "environ"
             || name.starts_with(".env")

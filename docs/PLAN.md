@@ -96,6 +96,7 @@ wren/
     markup.rs       # the simple formatting of her answers
     triggers.rs     # tasks she does when something happens
     access.rs       # commands and folders the owner allowed in the chat
+    opening.rs      # opens approved folders on the server, as root
   tests/
   data/             # gitignored in the code repo
     wren.db
@@ -130,7 +131,7 @@ Rules:
 
 ## Build phases
 
-Sixteen small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
+Seventeen small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
 
 | # | Phase | What gets built | Done when |
 | --- | --- | --- | --- |
@@ -151,6 +152,7 @@ Sixteen small phases, one pull request each, and Wren is usable from phase 1. Do
 | 14 | Triggers (added on 2026-12-26) | A cheap check without the model that starts a job when its result changes, suggested by her and approved by you. Details below | A merge to `main` of a test repository brings one release note, and 50 checks without a merge make no model call |
 | 15 | Live look (added on 2026-12-26) | Her steps in plain words while she works, in Telegram and `wren ui`, answers with simple formatting, time and cost instead of job numbers, a button to try again | A long task shows its steps in one message, and only the answer stays |
 | 16 | Access from the chat (added on 2026-12-26) | She asks for one exact command or one folder that she needs and may not use, with buttons, `/allowed` and `/disallow` | A refused command runs after one press on Approve, and is refused again after `/disallow` |
+| 17 | Open folders from the chat (added on 2026-12-26) | A root service, set up once by the owner, that opens approved folders for her user to read, inside folders the owner named | A folder in a closed home folder is read after one press on Approve and closed again by `/disallow`, while an `.env` in it and everything outside the named folders stay closed |
 
 Phases 0 to 3 are the core. If you stop there you already have a working remote agent. Phases 6 to 8 are what make her yours.
 
