@@ -46,8 +46,7 @@ const SHUT: &str = "shut";
 pub const VERSIONS: &str = "For a version, list its folder and read what was written when it was \
     installed or released, such as install-stamp.json, version.txt or a _version.py, and \
     pyproject.toml or package.json. A version such as 0.0.0 is a placeholder and never the \
-    answer: go on to the next file. When files differ, prefer what the installation wrote, and \
-    say which file it is from";
+    answer: go on to the next file. When files differ, go by what the installation wrote";
 
 /// Runs a command, or pretends to in the tests.
 type Run<'a> = &'a dyn Fn(&[&str]) -> Result<String, String>;
@@ -152,12 +151,12 @@ pub fn settle(queue: &Queue, what: &str, id: i64, error: &str) -> Result<(), Str
         _ => OPEN,
     };
     let settling = queue.writing()?;
-    let (file, status): (String, String) = settling
+    let (file, status, ends): (String, String, bool) = settling
         .query_row(
             "UPDATE suggestions SET base = ?2 WHERE id = ?1 AND substr(file, 1, length(?3)) = ?3
-             RETURNING file, status",
+             RETURNING file, status, lasts IS NOT NULL",
             params![id, base, PATH_PREFIX],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(db)?;
     let path = file.strip_prefix(PATH_PREFIX).unwrap_or(&file);
@@ -174,6 +173,8 @@ pub fn settle(queue: &Queue, what: &str, id: i64, error: &str) -> Result<(), Str
         ("open", false) => {
             notices::tell(queue, &format!("I could not get {path} opened: {error}."))?;
         }
+        // The owner chose that it ends, so it is no news.
+        (_, true) if ends => {}
         (_, true) => notices::tell(queue, &format!("{path} is closed to me again."))?,
         (_, false) => notices::tell(
             queue,
