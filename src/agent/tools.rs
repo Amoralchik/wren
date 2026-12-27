@@ -306,7 +306,7 @@ impl Tools {
         ToolSpec::function(
             PROPOSE_ACCESS,
             "Ask the owner to allow one more command, or one more folder or file to read. Give \
-             either `command` or `path`. Nothing is allowed until they approve it.",
+             either `command` or `path`. It returns their answer when they can give one now.",
             json!({
                 "type": "object",
                 "properties": {

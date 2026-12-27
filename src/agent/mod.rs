@@ -142,12 +142,17 @@ impl Agent {
             // The owner sees these lines, and looking back sends them out.
             let shown = tools.presentable(arguments.to_owned());
             log(&format!("tool {name} {shown}"));
-            let result = self.call_tool(&tools, job, name, arguments);
+            let result = if name == PROPOSE_ACCESS && self.can_wait(job) {
+                self.ask_owner(&tools, job, arguments)
+                    .unwrap_or_else(|error| Some(format!("error: {error}")))?
+            } else {
+                self.call_tool(&tools, job, name, arguments)
+            };
             log(&format!(
                 "result {}",
                 truncate(&result, LOGGED_RESULT_CHARS)
             ));
-            result
+            Some(result)
         };
         agent_loop::run(
             &Setup {
@@ -161,6 +166,22 @@ impl Agent {
             progress,
         )
     }
+}
+
+/// Reads what `propose_access` was called with, and the reason.
+fn wanted_access(arguments: &str) -> Result<(Target, String), String> {
+    // Some models send an empty text for what they leave out.
+    let given = |key| {
+        string_argument(arguments, key)
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+    };
+    let target = match (given("command"), given("path")) {
+        (Some(command), None) => Target::Command(command),
+        (None, Some(path)) => Target::Path(path),
+        _ => return Err("give either a command or a path".to_owned()),
+    };
+    Ok((target, string_argument(arguments, "why")?))
 }
 
 /// Only a job that the owner asked for. What a trigger, a watch or a review
@@ -249,6 +270,10 @@ impl Agent {
             _ => self.use_up(tools, job, name, arguments).and_then(|()| {
                 tools.run(name, arguments).map_err(|error| {
                     match access::way_to_allow(&self.data_dir, tools, name, arguments) {
+                        Some(way) if way.contains("\n/allow ") && self.can_wait(job) => format!(
+                            "{error}. If you need it, ask for it with `{PROPOSE_ACCESS}` now, \
+                             before you answer. {way}"
+                        ),
                         Some(way) => format!("{error}. {way}"),
                         None => error,
                     }
@@ -283,19 +308,42 @@ impl Agent {
         suggestions::suggest_change(&queue, &self.data_dir, &path, old.as_deref(), &new, &why)
     }
 
+    /// Whether the owner sees what this job asks, and can answer it. `wren ask`
+    /// stands alone: nobody may be there to press a button.
+    fn can_wait(&self, job: &Job) -> bool {
+        from_owner(job)
+            && Queue::open(&crate::database_path(&self.data_dir))
+                .and_then(|queue| queue.chat_of(job.id))
+                .is_ok_and(|chat| chat.is_some())
+    }
+
+    /// Asks for a permission, and returns the owner's answer. `None` while
+    /// there is none: the job is set aside, and calls this again.
+    fn ask_owner(
+        &self,
+        tools: &Tools,
+        job: &Job,
+        arguments: &str,
+    ) -> Result<Option<String>, String> {
+        let queue = Queue::open(&crate::database_path(&self.data_dir))?;
+        if queue.waits_for(job.id)?.is_some() {
+            let answer = access::answer(&queue, job.id)?;
+            if answer.is_some() {
+                queue.wait_for(job.id, None)?;
+            }
+            return Ok(answer);
+        }
+        let (target, why) = wanted_access(arguments)?;
+        let asked = suggestions::ask_access(&queue, &self.data_dir, tools, &target, &why, job.id)?;
+        let Some(id) = asked else {
+            return Ok(Some(access::REFUSED.to_owned()));
+        };
+        queue.wait_for(job.id, Some(id))?;
+        Ok(None)
+    }
+
     fn propose_access(&self, tools: &Tools, arguments: &str) -> Result<(), String> {
-        // Some models send an empty text for what they leave out.
-        let given = |key| {
-            string_argument(arguments, key)
-                .ok()
-                .filter(|text| !text.trim().is_empty())
-        };
-        let target = match (given("command"), given("path")) {
-            (Some(command), None) => Target::Command(command),
-            (None, Some(path)) => Target::Path(path),
-            _ => return Err("give either a command or a path".to_owned()),
-        };
-        let why = string_argument(arguments, "why")?;
+        let (target, why) = wanted_access(arguments)?;
         let queue = Queue::open(&crate::database_path(&self.data_dir))?;
         suggestions::suggest_access(&queue, &self.data_dir, tools, &target, &why)
     }
@@ -362,7 +410,7 @@ impl Agent {
             &Setup {
                 model: &self.model,
                 tools: &[],
-                run_tool: &|_, _| "error: there are no tools here".to_owned(),
+                run_tool: &|_, _| Some("error: there are no tools here".to_owned()),
                 save: &|_| {},
                 budget: &self.ask,
                 purse,

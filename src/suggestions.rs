@@ -297,8 +297,56 @@ pub fn suggest_access(
     target: &Target,
     why: &str,
 ) -> Result<(), String> {
+    let (target, closed) = check_access(data_dir, tools, target, why)?;
+    store_access(queue, &target, closed, why)
+}
+
+/// The same for a job that waits for the answer. Returns the number of the
+/// suggestion, or `None` when the owner said no to this job already.
+pub fn ask_access(
+    queue: &Queue,
+    data_dir: &Path,
+    tools: &Tools,
+    target: &Target,
+    why: &str,
+    job: i64,
+) -> Result<Option<i64>, String> {
+    let (target, closed) = check_access(data_dir, tools, target, why)?;
+    let refused: bool = queue
+        .conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM suggestions WHERE file = ?1 AND status = 'rejected'
+                            AND judged_at >= (SELECT created_at FROM jobs WHERE id = ?2))",
+            params![target.label(), job],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    if refused {
+        return Ok(None);
+    }
+    match store_access(queue, &target, closed, why) {
+        Err(error) if error == KNOWN => send_again(queue, &target)?,
+        stored => stored?,
+    }
+    queue
+        .conn
+        .query_row(
+            "SELECT max(id) FROM suggestions WHERE file = ?1 AND status = 'waiting'",
+            params![target.label()],
+            |row| row.get(0),
+        )
+        .map_err(db)
+}
+
+/// Returns the target as it is stored, and whether the server has to open it.
+fn check_access(
+    data_dir: &Path,
+    tools: &Tools,
+    target: &Target,
+    why: &str,
+) -> Result<(Target, bool), String> {
     let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
-    let (target, closed) = match target {
+    Ok(match target {
         Target::Command(command) => {
             let command = access::check_command(data_dir, tools, command.trim(), &why)?;
             (Target::Command(command), false)
@@ -308,7 +356,11 @@ pub fn suggest_access(
             (Target::Path(path), closed)
         }
         _ => return Err("it is not a command or a path".to_owned()),
-    };
+    })
+}
+
+fn store_access(queue: &Queue, target: &Target, closed: bool, why: &str) -> Result<(), String> {
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
     let waiting = waiting(queue)?;
     let requests = waiting
         .iter()
@@ -319,7 +371,7 @@ pub fn suggest_access(
         ));
     }
     let base = closed.then_some(opening::CLOSED);
-    insert(queue, &target, "", base, Some(&why))
+    insert(queue, target, "", base, Some(&why))
 }
 
 fn insert(
@@ -480,6 +532,8 @@ pub fn judge_for(
         return Ok(format!("Suggestion {id} was already {status}."));
     }
 
+    // The job that asked goes on by itself.
+    let job = queue.waiting_job(id)?;
     let (status, said) = if approve {
         let done = match &suggestion.target {
             Target::Trigger(command) => {
@@ -487,6 +541,11 @@ pub fn judge_for(
             }
             Target::Server(_) => changes::apply(queue, data_dir, &suggestion),
             // Being approved is all it takes: see `access`.
+            Target::Command(_) | Target::Path(_) if job.is_some() => Ok(format!(
+                "Allowed, {}. I go on now. /allowed shows all of it, and /disallow {id} takes \
+                 this back.",
+                lasts.in_words()
+            )),
             Target::Path(_) if suggestion.base.as_deref() == Some(opening::CLOSED) => Ok(format!(
                 "Allowed, {}. The server opens it now, and I tell you when that is done. \
                      /allowed shows all of it, and /disallow {id} takes this back.",
@@ -508,22 +567,31 @@ pub fn judge_for(
         changes::check_reject(data_dir, &suggestion)?;
         let said = match suggestion.target {
             Target::Trigger(_) => "Not set up. Ask me again if you want it changed.",
+            Target::Command(_) | Target::Path(_) if job.is_some() => {
+                "Not allowed. I answer without it."
+            }
             Target::Command(_) | Target::Path(_) => "Not allowed.",
             _ => "Not saved. I will not suggest it again.",
         };
         ("rejected", said.to_owned())
     };
     let kept = lasts.as_str().filter(|_| approve && suggestion.is_access());
-    let chat = match lasts {
-        Lasts::Chat if kept.is_some() => queue.open_conversation()?,
-        _ => None,
+    // It is for the job that asked, also when the owner started a new
+    // conversation meanwhile.
+    let (chat, used_by) = match (lasts, job) {
+        _ if kept.is_none() => (None, None),
+        (Lasts::Chat, Some((_, chat))) => (chat, None),
+        (Lasts::Chat, None) => (queue.open_conversation()?, None),
+        (Lasts::Once, job) => (None, job.map(|(id, _)| id)),
+        (Lasts::Always, _) => (None, None),
     };
     queue
         .conn
         .execute(
-            "UPDATE suggestions SET status = ?2, judged_at = unixepoch(), lasts = ?3, chat = ?4
+            "UPDATE suggestions SET status = ?2, judged_at = unixepoch(), lasts = ?3, chat = ?4,
+                    used_by = ?5
              WHERE id = ?1",
-            params![id, status, kept, chat],
+            params![id, status, kept, chat, used_by],
         )
         .map_err(db)?;
     // Only now, since root looks up what is approved. A failure is made up for

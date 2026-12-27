@@ -115,6 +115,7 @@ impl Progress {
             turns: self.turns,
             cost_usd: self.cost_usd,
             stopped,
+            waits: false,
         }
     }
 }
@@ -158,6 +159,8 @@ pub struct Outcome {
     pub stopped: Option<String>,
     /// What the answer is based on.
     pub looks: Vec<Look>,
+    /// There is no answer yet: the owner has to say something first.
+    pub waits: bool,
 }
 
 /// The owner's money, across all jobs.
@@ -172,7 +175,9 @@ pub struct Purse<'a> {
 pub struct Setup<'a> {
     pub model: &'a dyn Model,
     pub tools: &'a [ToolSpec],
-    pub run_tool: &'a dyn Fn(&str, &str) -> String,
+    /// Returns nothing when the owner has to answer first. The same call then
+    /// runs again when the job goes on.
+    pub run_tool: &'a dyn Fn(&str, &str) -> Option<String>,
     /// Called after every step.
     pub save: &'a dyn Fn(&Progress),
     pub budget: &'a Budget,
@@ -191,7 +196,12 @@ pub fn run(setup: &Setup, mut progress: Progress) -> Result<Outcome, String> {
     }
     loop {
         for call in progress.pending_calls() {
-            let result = (setup.run_tool)(&call.function.name, &call.function.arguments);
+            let Some(result) = (setup.run_tool)(&call.function.name, &call.function.arguments)
+            else {
+                let mut outcome = progress.outcome(String::new(), None);
+                outcome.waits = true;
+                return Ok(outcome);
+            };
             progress
                 .messages
                 .push(Message::tool_result(&call.id, &result));
@@ -434,7 +444,7 @@ mod tests {
             &Setup {
                 model,
                 tools: &[],
-                run_tool: &|name, arguments| format!("ran {name} with {arguments}"),
+                run_tool: &|name, arguments| Some(format!("ran {name} with {arguments}")),
                 save: &|progress| saved.borrow_mut().push(progress.clone()),
                 budget,
                 purse: &Purse {

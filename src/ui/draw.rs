@@ -12,7 +12,7 @@ use super::input::Input;
 use super::service::State;
 use super::{App, Screen};
 use crate::agent::tools::{SAFE_COMMANDS, SAFE_FOLDERS};
-use crate::jobs::queue::{DONE, FAILED, Job, Kind as JobKind, RUNNING};
+use crate::jobs::queue::{ASKING, DONE, FAILED, Job, Kind as JobKind, RUNNING};
 use crate::jobs::steps::Step;
 use crate::markup::{self, Row};
 use crate::memory::File;
@@ -410,6 +410,10 @@ fn add_job(lines: &mut Vec<Line<'static>>, job: &Job, daemon: &State, width: usi
             }
         }
         RUNNING => return,
+        ASKING => add(
+            "She needs your permission to go on: press Tab until you see her suggestion.",
+            Style::new().fg(Color::Yellow),
+        ),
         _ if matches!(daemon, State::Stopped(_)) => {
             add(
                 "waiting: she is stopped, press Ctrl+R to start her",

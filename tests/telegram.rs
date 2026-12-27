@@ -429,6 +429,9 @@ fn version_check(body: &str) -> Value {
         Some(result) if body.contains("only try it") => {
             json!({"role": "assistant", "content": format!("I got: {result}")})
         }
+        Some(result) if result.contains("The owner allowed it") => {
+            call("shell", json!({"command": "git --version"}))
+        }
         Some(result) if result.contains("not on the owner's safe list") => call(
             "propose_access",
             json!({"command": "git --version", "why": "It shows the version."}),
@@ -1256,7 +1259,6 @@ fn a_command_can_be_allowed_from_the_chat() {
         "the request",
         said("Shall I be allowed to run this command?"),
     );
-    fake.wait_for("the answer", said("It is not allowed yet"));
     fake.change(|world| {
         assert!(!said("git version")(world), "it ran without approval");
         world.updates.push(json!({
@@ -1268,7 +1270,7 @@ fn a_command_can_be_allowed_from_the_chat() {
         }));
     });
     fake.wait_for("the approval", said("/disallow 1 takes this back"));
-    fake.message(3, OWNER, "and now the version of git?");
+    // Without being asked again.
     fake.wait_for("the version", said("git version"));
     fake.message(4, OWNER, "/allowed");
     fake.wait_for("the list", said("1. command: git --version"));
@@ -1276,6 +1278,69 @@ fn a_command_can_be_allowed_from_the_chat() {
     fake.wait_for("the end", said("1 is no longer allowed."));
 
     drop(daemon);
+    std::fs::remove_dir_all(&data_dir).expect("clean up");
+}
+
+/// She waits for the owner's answer without holding up anything else, also
+/// over a restart and after a new conversation began.
+#[test]
+fn a_question_waits_for_permission_and_goes_on_by_itself() {
+    let data_dir = temp_data_dir("waits");
+    let fake = Fake::start();
+    let daemon = fake.daemon(&data_dir);
+    let said = |text: &'static str| {
+        move |world: &World| world.sent.iter().any(|(_, body)| body.contains(text))
+    };
+    let press = |update: i64, data: &str| {
+        fake.change(|world| {
+            world.updates.push(json!({
+                "update_id": update,
+                "callback_query": {
+                    "id": "x", "from": {"id": OWNER}, "data": data,
+                    "message": {"message_id": 77, "chat": {"id": OWNER}, "text": "?"},
+                },
+            }));
+        });
+    };
+    fake.message(1, OWNER, "check the version of git");
+    fake.wait_for("the request", said("Shall I be allowed to run"));
+    let database = rusqlite::Connection::open(data_dir.join("wren.db")).expect("database");
+    wait_for_row(
+        &database,
+        "the wait",
+        "jobs WHERE id = 1 AND status = 'asking'",
+    );
+    drop(daemon);
+    let daemon = fake.daemon(&data_dir);
+    fake.message(2, OWNER, "/new");
+    fake.wait_for("the new conversation", said("new conversation"));
+    fake.message(3, OWNER, "how full is the disk?");
+    fake.wait_for("another answer meanwhile", said("40% full"));
+    fake.change(|world| assert!(!said("I got")(world), "she answered too early"));
+
+    // Allowed for its own conversation, which is over once it is answered.
+    press(4, "memory 1 chat");
+    fake.wait_for("the word", said("I go on now"));
+    fake.wait_for("the answer by itself", said("I got: exit code: 0"));
+    wait_for_row(
+        &database,
+        "its end",
+        "suggestions WHERE id = 1 AND status = 'removed'",
+    );
+
+    // Only a no ends in an answer without it.
+    fake.message(5, OWNER, "check the version of git");
+    fake.wait_for("the second request", said("memory 2 no"));
+    press(6, "memory 2 no");
+    fake.wait_for("the refusal", said("I got: The owner said no"));
+    fake.change(|world| {
+        let asked = world.sent.iter();
+        let asked = asked.filter(|(_, body)| body.contains("Shall I be allowed"));
+        assert_eq!(asked.count(), 2, "asked again");
+    });
+
+    drop(daemon);
+    drop(database);
     std::fs::remove_dir_all(&data_dir).expect("clean up");
 }
 

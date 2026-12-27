@@ -318,6 +318,7 @@ pub fn looks_of_today(queue: &Queue, watch_id: i64) -> Result<Vec<Look>, String>
 /// The result of a check that found everything as it was.
 pub fn unchanged() -> Outcome {
     Outcome {
+        waits: false,
         answer: "SAME".to_owned(),
         turns: 0,
         cost_usd: 0.0,
@@ -433,6 +434,7 @@ pub fn settle(
             queue.finish(
                 job.id,
                 &Outcome {
+                    waits: false,
                     answer,
                     turns: outcome.turns,
                     cost_usd: outcome.cost_usd,
@@ -828,6 +830,7 @@ mod tests {
             tick(&queue, now + hour * 60).expect("tick");
             run_one(&queue, Kind::Watch, &|_| {
                 Ok(Outcome {
+                    waits: false,
                     looks: looks.clone(),
                     stopped: stopped.map(str::to_owned),
                     ..outcome(answer)

@@ -131,7 +131,7 @@ Rules:
 
 ## Build phases
 
-Eighteen small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
+Nineteen small phases, one pull request each, and Wren is usable from phase 1. Do not start a phase until the previous check passes.
 
 | # | Phase | What gets built | Done when |
 | --- | --- | --- | --- |
@@ -154,6 +154,7 @@ Eighteen small phases, one pull request each, and Wren is usable from phase 1. D
 | 16 | Access from the chat (added on 2026-12-26) | She asks for one exact command or one folder that she needs and may not use, with buttons, `/allowed` and `/disallow` | A refused command runs after one press on Approve, and is refused again after `/disallow` |
 | 17 | Open folders from the chat (added on 2026-12-26) | A root service, set up once by the owner, that opens approved folders for her user to read, inside folders the owner named | A folder in a closed home folder is read after one press on Approve and closed again by `/disallow`, while an `.env` in it and everything outside the named folders stay closed |
 | 18 | Permissions for a while (added on 2026-12-26) | `/allow`, the line for it with every refusal, and the choice between once, this conversation and always | Refused, asked how, line sent back, allowed once: she answers one time and is refused again. The same for a conversation until `/new`, and for always until `/disallow` |
+| 19 | Wait for the owner's answer (added on 2026-12-27) | A job that needs a permission is set aside until the owner presses a button, then goes on at the same step | Asked, allowed, and the answer comes without asking again. A no ends in an answer without it. Other questions are answered meanwhile, and a restart loses nothing |
 
 Phases 0 to 3 are the core. If you stop there you already have a working remote agent. Phases 6 to 8 are what make her yours.
 

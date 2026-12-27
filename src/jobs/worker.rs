@@ -15,7 +15,7 @@ use crate::{triggers, watches};
 const STORE_RETRY: Duration = Duration::from_millis(500);
 
 /// Runs a job that was claimed, and stores its result. Returns whether it
-/// succeeded.
+/// is done.
 pub fn run(
     queue: &Queue,
     job: &Job,
@@ -26,6 +26,7 @@ pub fn run(
         let stored = match (&result, job.watch_id, job.trigger_id) {
             (_, Some(watch_id), _) => watches::settle(queue, job, watch_id, &result),
             (_, _, Some(trigger_id)) => triggers::settle(queue, job, trigger_id, &result),
+            (Ok(outcome), ..) if outcome.waits => queue.set_aside(job.id),
             (Ok(outcome), ..) => queue.finish(job.id, outcome),
             (Err(error), ..) => queue.fail(job.id, error),
         };
@@ -35,7 +36,7 @@ pub fn run(
                 eprintln!("job {}: {error}; storing the result again", job.id);
                 thread::sleep(STORE_RETRY);
             }
-            stored => return stored.map(|()| result.is_ok()),
+            stored => return stored.map(|()| result.is_ok_and(|outcome| !outcome.waits)),
         }
     }
 }

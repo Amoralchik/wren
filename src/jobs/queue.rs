@@ -2,7 +2,8 @@
 //!
 //! A job moves `queued` -> `running` -> `done` or `failed`. A job found
 //! `running` when the daemon starts was cut off by a restart, so it goes back
-//! to `queued`, up to `MAX_ATTEMPTS` times.
+//! to `queued`, up to `MAX_ATTEMPTS` times. One that needs a permission is
+//! `asking` until the owner answers, and then goes on as `running`.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use crate::review;
 #[cfg(test)]
 pub const QUEUED: &str = "queued";
 pub const RUNNING: &str = "running";
+pub const ASKING: &str = "asking";
 pub const DONE: &str = "done";
 pub const FAILED: &str = "failed";
 
@@ -41,7 +43,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 /// What changed after phase 2, in order. `PRAGMA user_version` counts how
 /// many of them a database already has.
-const UPGRADES: [&str; 15] = [
+const UPGRADES: [&str; 16] = [
     // Jobs that came in as a Telegram message.
     "ALTER TABLE jobs ADD COLUMN message_id INTEGER;
      ALTER TABLE jobs ADD COLUMN delivered_at INTEGER;",
@@ -140,6 +142,9 @@ const UPGRADES: [&str; 15] = [
     "ALTER TABLE suggestions ADD COLUMN lasts TEXT;
      ALTER TABLE suggestions ADD COLUMN used_by INTEGER;
      ALTER TABLE suggestions ADD COLUMN chat INTEGER;",
+    // Jobs that wait for the owner's answer to a suggestion, and since when.
+    "ALTER TABLE jobs ADD COLUMN waits_for INTEGER;
+     ALTER TABLE jobs ADD COLUMN asked_at INTEGER;",
 ];
 
 /// How much of a chat the model gets to see again.
@@ -149,6 +154,16 @@ const LISTED_CHATS: u32 = 100;
 /// After this long without a word, a Telegram message starts a new
 /// conversation: old topics would only cost money and mix in.
 const CONVERSATION_SECONDS: i64 = 6 * 60 * 60;
+
+/// Whether a job has waited enough: the owner answered, and the server had a
+/// minute to open what they allowed. Without an answer it goes on when a
+/// conversation would be over.
+const ANSWERED: &str = "(asked_at <= unixepoch() - 21600
+    OR NOT EXISTS (SELECT 1 FROM suggestions s
+                   WHERE s.id = waits_for
+                     AND (s.status = 'waiting'
+                          OR (s.status = 'approved' AND s.base IS 'closed'
+                              AND s.judged_at > unixepoch() - 60))))";
 
 const REQUEST_PREVIEW_CHARS: usize = 60;
 
@@ -530,7 +545,7 @@ impl Queue {
             .conn
             .prepare(
                 "SELECT chat, (SELECT request FROM jobs AS first WHERE first.id = jobs.chat),
-                        max(status IN ('queued', 'running'))
+                        max(status IN ('queued', 'running', 'asking'))
                  FROM jobs WHERE chat IS NOT NULL
                  GROUP BY chat ORDER BY max(id) DESC LIMIT ?1",
             )
@@ -656,7 +671,7 @@ impl Queue {
         Ok(id)
     }
 
-    fn chat_of(&self, job_id: i64) -> Result<Option<i64>, String> {
+    pub fn chat_of(&self, job_id: i64) -> Result<Option<i64>, String> {
         self.conn
             .query_row(
                 "SELECT chat FROM jobs WHERE id = ?1",
@@ -732,7 +747,7 @@ impl Queue {
                         unixepoch() - created_at
                  FROM jobs
                  WHERE message_id IS NOT NULL
-                   AND (status IN ('queued', 'running')
+                   AND (status IN ('queued', 'running', 'asking')
                         OR (progress_message IS NOT NULL AND delivered_at IS NOT NULL))
                  ORDER BY id"
             ))
@@ -863,7 +878,9 @@ impl Queue {
                     "UPDATE jobs
                      SET status = 'running', started_at = unixepoch(), attempts = attempts + 1
                      WHERE id = (SELECT id FROM jobs
-                                 WHERE status = 'queued' AND kind = ?1
+                                 WHERE kind = ?1
+                                   AND (status = 'queued'
+                                        OR (status = 'asking' AND {ANSWERED}))
                                    AND NOT (?2 AND (watch_id IS NOT NULL OR scheduled))
                                  ORDER BY id LIMIT 1)
                      RETURNING {COLUMNS}"
@@ -924,6 +941,56 @@ impl Queue {
             )
             .map_err(db)?;
         Ok(changed == 1)
+    }
+
+    /// Notes for which suggestion a job waits, or that it has the answer.
+    pub fn wait_for(&self, id: i64, suggestion: Option<i64>) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE jobs SET waits_for = ?2, asked_at = unixepoch() WHERE id = ?1",
+                params![id, suggestion],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    /// The suggestion that a job waits for, and whether it has waited enough.
+    pub fn waits_for(&self, id: i64) -> Result<Option<(i64, bool)>, String> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT waits_for, {ANSWERED} FROM jobs
+                     WHERE id = ?1 AND waits_for IS NOT NULL"
+                ),
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    /// The job that waits for this suggestion, with its chat.
+    pub fn waiting_job(&self, suggestion: i64) -> Result<Option<(i64, Option<i64>)>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, chat FROM jobs
+                 WHERE waits_for = ?1 AND status IN ('running', 'asking') ORDER BY id LIMIT 1",
+                params![suggestion],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(db)
+    }
+
+    /// Sets a job aside until the owner has answered, so others can run.
+    pub fn set_aside(&self, id: i64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE jobs SET status = 'asking', attempts = 0 WHERE id = ?1",
+                params![id],
+            )
+            .map_err(db)?;
+        Ok(())
     }
 
     pub fn finish(&self, id: i64, outcome: &Outcome) -> Result<(), String> {
@@ -1054,6 +1121,7 @@ pub mod tests {
 
     pub fn outcome(answer: &str) -> Outcome {
         Outcome {
+            waits: false,
             answer: answer.to_owned(),
             turns: 2,
             cost_usd: 0.01,

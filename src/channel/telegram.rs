@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::access::{self, Lasts};
 use crate::agent::truncate;
 use crate::jobs::queue::{
-    DONE, FAILED, Job, Kind, Queue, RUNNING, Replied, Watched, after_command, duration,
+    ASKING, DONE, FAILED, Job, Kind, Queue, RUNNING, Replied, Watched, after_command, duration,
 };
 use crate::jobs::steps::{self, Step};
 use crate::markup;
@@ -904,6 +904,11 @@ fn replied(queue: &Queue, message: &Incoming) -> Result<Option<Replied>, String>
 /// only just begun: many are done before anyone could read it.
 fn progress_text(work: &Watched, steps: &[Step]) -> Option<String> {
     let job = &work.job;
+    if job.status == ASKING {
+        // The question itself is a message of its own.
+        let waits = "I need your permission to go on. Please press a button in my question.";
+        return work.progress.map(|_| waits.to_owned());
+    }
     if job.status != RUNNING {
         let behind = "I am still busy with something else. This is next.";
         return (work.age >= SHOW_AFTER_SECONDS).then(|| behind.to_owned());
@@ -1001,6 +1006,7 @@ fn status(jobs: &[Job]) -> String {
             match job.status.as_str() {
                 DONE => format!("✓ {request}"),
                 FAILED => format!("✗ {request}"),
+                ASKING => format!("? {request} (waiting for your answer)"),
                 RUNNING => format!("▸ {request} ({} so far)", job.used()),
                 _ => format!("… {request} (waiting)"),
             }
