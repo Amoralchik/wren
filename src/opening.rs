@@ -165,6 +165,8 @@ pub fn settle(queue: &Queue, what: &str, id: i64, error: &str) -> Result<(), Str
     match (what, error.is_empty()) {
         // Taken back meanwhile, so it is closed again next.
         ("open", true) if status != "approved" => {}
+        // It goes on by itself, and the owner gets its answer.
+        ("open", true) if queue.waiting_job(id)?.is_some() => {}
         ("open", true) => notices::tell(
             queue,
             &format!("{path} is open to me now. Ask me again, and I will look."),

@@ -302,6 +302,7 @@ fn run_job(queue: &Queue, agent: &Agent, data_dir: &Path, job: &Job) -> Result<O
     });
 
     match &result {
+        Ok(outcome) if outcome.waits => log("waits for the owner's answer"),
         Ok(outcome) => {
             if job.kind.is_long()
                 && let Err(error) = worker::save_report(data_dir, job, outcome)

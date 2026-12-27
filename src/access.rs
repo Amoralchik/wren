@@ -395,6 +395,41 @@ pub fn ask(queue: &Queue, data_dir: &Path, text: &str) -> Result<String, String>
     })
 }
 
+/// What the model hears when the owner said no.
+pub const REFUSED: &str = "The owner said no. Do not ask for it again, or for a way around it. \
+    Answer with what you have, and say what you could not check and why.";
+
+/// The owner's answer to what a job asked for, in words for the model. `None`
+/// while the job has to wait.
+pub fn answer(queue: &Queue, job: i64) -> Result<Option<String>, String> {
+    let Some((id, true)) = queue.waits_for(job)? else {
+        return Ok(None);
+    };
+    let (status, base): (String, Option<String>) = queue
+        .conn
+        .query_row(
+            "SELECT status, base FROM suggestions WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(db)?;
+    let answer = match status.as_str() {
+        "approved" if base.is_none() || base.as_deref() == Some(opening::OPEN) => {
+            "The owner allowed it. Use it now, and go on with what they asked."
+        }
+        "approved" => {
+            "The owner allowed it, but the server did not open it. Answer with what you have, \
+             and say so."
+        }
+        "waiting" => {
+            "The owner did not answer yet. Do not ask again. Answer with what you have, and say \
+             what is missing. They can still press a button above, and then ask you again."
+        }
+        _ => REFUSED,
+    };
+    Ok(Some(answer.to_owned()))
+}
+
 /// What the owner allowed this way, with the number of each.
 pub fn allowed(queue: &Queue) -> Result<Vec<Allowed>, String> {
     select(queue, "s.status = 'approved' ORDER BY s.id", &[])
@@ -506,7 +541,7 @@ pub fn expire(queue: &Queue, data_dir: &Path) -> Result<(), String> {
          AND ((s.used_by IS NULL AND s.chat IS NULL AND s.judged_at < unixepoch() - ?2)
               OR EXISTS (SELECT 1 FROM jobs WHERE id = s.used_by AND status IN ('done', 'failed'))
               OR (s.chat IS NOT NULL AND s.chat IS NOT ?1 AND NOT EXISTS (
-                      SELECT 1 FROM jobs WHERE chat = s.chat AND status IN ('queued', 'running'))))",
+                      SELECT 1 FROM jobs WHERE chat = s.chat AND status IN ('queued', 'running', 'asking'))))",
         &[&queue.open_conversation()?, &UNUSED_SECONDS],
     )?;
     if over.is_empty() {
@@ -554,11 +589,13 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        allowed, check_command, check_path, commands_to_open, folder_of, overview, remove,
+        REFUSED, allowed, answer, check_command, check_path, commands_to_open, folder_of, overview,
+        remove,
     };
     use crate::agent::load_tools;
     use crate::agent::tools::Tools;
-    use crate::jobs::queue::Queue;
+    use crate::jobs::queue::tests::memory_queue;
+    use crate::jobs::queue::{Kind, Queue};
     use crate::suggestions::{Target, history, judge, suggest_access, waiting};
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -682,6 +719,40 @@ mod tests {
             assert!(error.contains(expected), "{path}: {error}");
         }
         std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn a_job_waits_for_an_answer_but_not_forever() {
+        let queue = memory_queue();
+        let set = |sql: &str| queue.conn.execute_batch(sql).expect("set");
+        let id = queue.enqueue("x", Kind::Ask).expect("enqueue");
+        set("INSERT INTO suggestions (file, change, base) VALUES ('read: /srv/x', '', 'closed')");
+        let goes_on = || {
+            queue.wait_for(id, Some(1)).expect("wait");
+            queue.set_aside(id).expect("set aside");
+            queue.claim_next(Kind::Ask).expect("claim").is_some()
+        };
+        let said = || answer(&queue, id).expect("answer").unwrap_or_default();
+
+        assert!(!goes_on(), "without an answer");
+        assert_eq!(said(), "");
+        set("UPDATE jobs SET asked_at = unixepoch() - 6 * 3600");
+        assert!(queue.claim_next(Kind::Ask).expect("claim").is_some());
+        assert!(said().contains("did not answer yet"));
+
+        // Allowed, but the server has not opened it yet.
+        set("UPDATE suggestions SET status = 'approved', judged_at = unixepoch()");
+        assert!(!goes_on());
+        set("UPDATE suggestions SET judged_at = unixepoch() - 60");
+        assert!(goes_on());
+        assert!(said().contains("the server did not open it"));
+        set("UPDATE suggestions SET judged_at = unixepoch(), base = 'open'");
+        assert!(goes_on());
+        assert!(said().starts_with("The owner allowed it. "));
+
+        set("UPDATE suggestions SET status = 'rejected'");
+        assert!(goes_on());
+        assert_eq!(said(), REFUSED);
     }
 
     #[test]

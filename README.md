@@ -56,7 +56,7 @@ cp docs/safe-folders.example.txt data/safe-folders.txt
 
 ## What she may do
 
-- **Commands** run only when they match your safe list, and never through a shell. Options such as `-n` have to be on the list too. She never edits it, but when she needs one more command or folder she asks you in the chat. You approve exactly what you see, once, for the conversation or always, and `/disallow` takes it back. If you [set it up](docs/DEPLOY.md#12-open-folders-from-the-chat), your approval also opens folders that the server keeps closed to her, inside those you name.
+- **Commands** run only when they match your safe list, and never through a shell. Options such as `-n` have to be on the list too. She never edits it, but when she needs one more command or folder she asks you in the chat. Her work on your question waits for your answer and then goes on by itself. You approve exactly what you see, once, for the conversation or always, and `/disallow` takes it back. If you [set it up](docs/DEPLOY.md#12-open-folders-from-the-chat), your approval also opens folders that the server keeps closed to her, inside those you name.
 - **Files**: she can read text files in the folders you list, except those that look like secrets by name. Run her as a user of her own, as the deploy guide does.
 - **Changes** to a file are shown to you line by line and written only after you approve. The old file and the diff are kept.
 - **Telegram**: only your user ID is answered.
