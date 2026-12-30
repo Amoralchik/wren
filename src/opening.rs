@@ -104,7 +104,8 @@ fn describe(folders: &[PathBuf]) -> String {
          in it, ask for it with `propose_access` and `path`, and their approval opens it, even \
          when the server keeps it closed:\n{}\n\
          When a question is about something that one of them seems to belong to, go by it at once. \
-         Do not ask the owner for a path or for output. A program of another user cannot be \
+         For anything else, leave them alone: that they are named here does not mean that what \
+         you look for is in them. Do not ask the owner for a path or for output. A program of another user cannot be \
          started, but files tell much of the same. {VERSIONS}",
         list.join("\n")
     )

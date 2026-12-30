@@ -280,13 +280,13 @@ pub fn details(target: &Target, why: &str, closed: bool) -> String {
     match target {
         Target::Command(command) => format!(
             "{why}\n\nExactly this, and nothing after it:\n{command}\n\n\
-             I could then run it in any job, without asking again. I cannot check that it is \
+             While this is allowed, I can run it without asking again. I cannot check that it is \
              harmless, so approve it only if you know that it changes nothing. What it prints \
              goes to your model provider."
         ),
         Target::Path(path) => format!(
             "{why}\n\nThis, and everything below it:\n{path}\n\n\
-             I could then read the text files there in any job, except those that look like \
+             While this is allowed, I can read the text files there, except those that look like \
              secrets by name. What I read goes to your model provider.{}",
             if closed {
                 "\n\nThe server keeps this closed to me. If you approve, it is opened there for \
