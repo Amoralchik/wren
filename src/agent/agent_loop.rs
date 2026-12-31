@@ -26,7 +26,12 @@ const SHRUNK_CHARS: usize = 160_000;
 const DROPPED: &str = "[dropped to save space; run it again if you still need it]";
 
 const WRAP_UP: &str = "Your budget for this job is used up, so you cannot call tools any more. \
-    Answer now with what you found so far, and say plainly what you did not get to check.";
+    Answer now with what you found so far, and say plainly what you did not get to check. \
+    When a missing permission is what stopped you, name the one that would help most, with its \
+    /allow line if a tool gave you one.";
+
+/// From how many steps before the end the model is told.
+const LAST_STEPS: u32 = 3;
 
 /// Hard limits for one job. The first one hit ends the search, and the model
 /// gets one last call to sum up.
@@ -220,9 +225,11 @@ pub fn run(setup: &Setup, mut progress: Progress) -> Result<Outcome, String> {
 
         shrink(&mut progress.messages, MAX_CHARS, SHRUNK_CHARS);
         let time_left = setup.budget.time.as_secs_f64() - progress.seconds;
+        let mut messages = progress.messages.clone();
+        messages.extend(few_steps_left(setup.budget, &progress));
         let reply = ask(
             setup,
-            &progress.messages,
+            &messages,
             true,
             Duration::from_secs_f64(time_left.max(0.0)),
         )?;
@@ -294,6 +301,18 @@ fn wrap_up(setup: &Setup, mut progress: Progress, reason: String) -> Result<Outc
     };
     let answer = reply.message.content.unwrap_or_default();
     Ok(progress.outcome(answer, Some(reason)))
+}
+
+/// Tells the model that the end is near, so it does not start on something
+/// new. Only sent along, never saved: the next step has another number.
+fn few_steps_left(budget: &Budget, progress: &Progress) -> Option<Message> {
+    let left = budget.turns.saturating_sub(progress.turns);
+    (progress.turns > 0 && left <= LAST_STEPS).then(|| {
+        Message::user(&format!(
+            "Not from the owner: steps left for this job, your answer included: {left}. Do only \
+             what the answer still needs most, or answer now."
+        ))
+    })
 }
 
 fn over_budget(budget: &Budget, progress: &Progress) -> Option<String> {
@@ -553,6 +572,32 @@ mod tests {
             let (messages, may_call_tools) = seen.last().expect("a last call");
             assert_eq!(messages.last(), Some(&Message::user(WRAP_UP)));
             assert!(!may_call_tools);
+        }
+    }
+
+    #[test]
+    fn the_model_is_told_when_few_steps_are_left() {
+        let model = Scripted::new(vec![
+            calls(&["c1"]),
+            calls(&["c2"]),
+            calls(&["c3"]),
+            says("done"),
+        ]);
+        let (result, saved) = go(&model, &budget(), start());
+        result.expect("runs");
+        let told = |messages: &[Message]| {
+            let last = messages.last().and_then(|m| m.content.clone());
+            last.filter(|text| text.contains("steps left"))
+        };
+        let seen = model.seen.borrow();
+        let told_each: Vec<_> = seen.iter().map(|(messages, _)| told(messages)).collect();
+        assert_eq!(told_each[..2], [None, None]);
+        assert!(told_each[2].as_ref().is_some_and(|t| t.contains(": 3.")));
+        assert!(told_each[3].as_ref().is_some_and(|t| t.contains(": 2.")));
+        // It is not part of the conversation that is kept.
+        for step in saved {
+            let users = step.messages.iter().filter(|m| m.role == "user");
+            assert_eq!(users.count(), 1);
         }
     }
 
